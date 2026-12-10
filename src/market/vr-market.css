@@ -1,0 +1,120 @@
+/*
+ * VR Market HUD — styles ported verbatim from vr-market-webxr 2.html, scoped under
+ * .vrm so they never leak into the rest of the platform.
+ */
+.vrm{position:fixed;inset:0;overflow:hidden;background:#cfd8dc;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;user-select:none;-webkit-user-select:none;line-height:normal}
+.vrm .stage{position:fixed;inset:0}
+.vrm #xrButtons{position:fixed;right:14px;bottom:14px;z-index:30;display:flex;gap:8px}
+.vrm #xrButtons button{min-width:64px;height:44px;border-radius:10px;border:0;background:rgba(0,0,0,.62);color:#fff;font-weight:800;font-size:15px;cursor:pointer;padding:0 14px}
+.vrm #xrButtons button:hover{background:rgba(0,0,0,.8)}
+.vrm.xr #xrButtons{display:none}
+.vrm #tip{position:fixed}
+.vrm, .vrm *{box-sizing:border-box;margin:0;padding:0}
+.vrm canvas{display:block;touch-action:none;outline:none}
+.vrm.xr .hud,.vrm.xr #results,.vrm.xr #start{display:none!important}
+.vrm #xrHint{position:fixed;right:14px;bottom:72px;z-index:6;background:rgba(0,0,0,.55);color:#fff;font-size:12px;font-weight:700;padding:6px 10px;border-radius:8px;pointer-events:none}
+.vrm .hud{position:fixed;z-index:5;pointer-events:none}
+.vrm .hidden{display:none!important}
+.vrm #topbar{top:14px;left:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;max-width:calc(100% - 300px)}
+.vrm .pill{background:rgba(18,28,24,.75);color:#fff;padding:8px 15px;border-radius:999px;font-weight:800;font-size:15px;backdrop-filter:blur(6px);box-shadow:0 4px 14px rgba(0,0,0,.25);letter-spacing:.3px}
+.vrm #brand{background:linear-gradient(90deg,#1f9d3a,#7cc83c)}
+.vrm #timer.low{background:#d62828;animation:vrm-pulse .8s infinite}
+.vrm #autoBadge{background:linear-gradient(90deg,#6d28d9,#a855f7)}
+@keyframes vrm-pulse{50%{transform:scale(1.07)}}
+.vrm #listPanel{top:14px;right:14px;width:262px;pointer-events:auto;cursor:default;
+  background:repeating-linear-gradient(#fffef8 0 27px,#a9c5ec 27px 28px);background-position:0 46px;
+  box-shadow:0 10px 30px rgba(0,0,0,.28), inset 30px 0 0 -28px #f28b8b;
+  padding:12px 14px 12px 38px;border-radius:5px;transform:rotate(1.2deg);transition:transform .25s,opacity .25s}
+.vrm #listPanel.closed{transform:translateX(120%) rotate(8deg);opacity:0;pointer-events:none}
+.vrm #listPanel h2{font-family:Impact,"Arial Black",sans-serif;color:#e3262b;font-size:29px;line-height:34px;letter-spacing:1px;margin-bottom:2px}
+.vrm #listItems li{list-style:none;font-family:"Segoe Print","Bradley Hand","Comic Sans MS","Chalkboard SE",cursive;color:#1638b8;font-size:18px;line-height:28px;display:flex;justify-content:space-between;gap:6px;cursor:pointer;border-radius:4px;padding:0 4px;margin-left:-4px}
+.vrm #listItems li:hover{background:rgba(34,197,94,.15)}
+.vrm #listItems li.done{color:#6b9a74;text-decoration:line-through}
+.vrm #listItems li.loc{background:rgba(34,197,94,.25)}
+.vrm #listPanel .meta{font-size:12px;color:#333;text-align:center;font-weight:700;margin-top:2px}
+.vrm #listPanel .money{font-family:"Comic Sans MS",cursive;color:#14a03c;font-weight:800;text-align:center;font-size:17px;line-height:28px}
+.vrm #listPanel .tl{font-family:"Comic Sans MS",cursive;color:#e3262b;text-align:center;font-size:14px;line-height:26px;letter-spacing:1px}
+.vrm #listPanel .hint{font-size:11px;color:#777;text-align:center}
+.vrm #teleMenu{left:14px;top:50%;transform:translateY(-50%);display:flex;flex-direction:column;gap:8px;pointer-events:auto}
+.vrm .tbtn{width:48px;height:48px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#6fc0ff,#1b67cf);border:2px solid #fff;font-size:22px;display:grid;place-items:center;cursor:pointer;position:relative;box-shadow:0 4px 12px rgba(0,0,0,.3);transition:transform .15s}
+.vrm .tbtn:hover{transform:scale(1.12)}
+.vrm .tbtn span{position:absolute;left:56px;white-space:nowrap;background:rgba(27,103,207,.92);color:#fff;font-size:12px;font-weight:700;padding:4px 9px;border-radius:6px;opacity:0;transition:.15s;pointer-events:none}
+.vrm .tbtn:hover span{opacity:1}
+.vrm #cartHud{bottom:16px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:12px;pointer-events:auto}
+.vrm .stat{font-weight:900;font-size:21px;text-shadow:0 2px 6px rgba(0,0,0,.6),0 0 2px #000;white-space:nowrap}
+.vrm .stat.items{color:#7fc4ff}
+.vrm .stat.total{color:#ff5a5a}
+.vrm .stat b{color:#fff}
+.vrm .stat.total b.over{color:#ff3b3b}
+.vrm .rbtn{width:58px;height:58px;border-radius:50%;border:3px solid #fff;display:grid;place-items:center;font-size:25px;cursor:pointer;box-shadow:0 6px 16px rgba(0,0,0,.35);transition:transform .15s;position:relative}
+.vrm .rbtn:hover{transform:scale(1.1)}
+.vrm .rbtn.on{box-shadow:0 0 0 4px #c084fc,0 6px 16px rgba(0,0,0,.35)}
+.vrm .yellow{background:radial-gradient(circle at 35% 30%,#ffd968,#f29d0b)}
+.vrm .blue{background:radial-gradient(circle at 35% 30%,#62aaff,#1248c0)}
+.vrm .green{background:radial-gradient(circle at 35% 30%,#b6ea6c,#4a9a19)}
+.vrm .purple{background:radial-gradient(circle at 35% 30%,#c79bff,#6d28d9)}
+.vrm #tip{background:rgba(255,255,255,.96);color:#14321c;padding:7px 12px;border-radius:10px;font-weight:800;font-size:14px;box-shadow:0 6px 18px rgba(0,0,0,.25);border:2px solid #2fb24a;transform:translate(16px,16px);opacity:0;transition:opacity .12s;white-space:nowrap}
+.vrm #tip small{display:block;font-weight:600;color:#4a6a52;font-size:11px}
+.vrm #toast{top:74px;left:50%;transform:translateX(-50%);background:rgba(20,30,25,.88);color:#fff;padding:10px 18px;border-radius:12px;font-weight:700;font-size:15px;opacity:0;transition:opacity .25s,top .25s;text-align:center}
+.vrm #toast.show{opacity:1;top:84px}
+.vrm #toast.good{background:rgba(22,140,60,.95)}
+.vrm #toast.bad{background:rgba(200,40,40,.95)}
+.vrm #help{left:14px;bottom:14px;color:#fff;font-size:12px;font-weight:600;background:rgba(0,0,0,.45);padding:6px 10px;border-radius:8px;max-width:260px;line-height:1.5}
+.vrm #dpad{left:14px;bottom:60px;display:none;grid-template-columns:repeat(3,54px);grid-template-rows:repeat(2,54px);gap:6px;pointer-events:auto}
+.vrm #dpad div{background:rgba(255,255,255,.85);border-radius:14px;display:grid;place-items:center;font-size:24px;font-weight:900;color:#1b67cf;box-shadow:0 3px 10px rgba(0,0,0,.25)}
+.vrm #dpad .up{grid-column:2}
+.vrm #dpad .left{grid-column:1;grid-row:2}
+.vrm #dpad .down{grid-column:2;grid-row:2}
+.vrm #dpad .right{grid-column:3;grid-row:2}
+.vrm #fade{position:fixed;inset:0;background:#fff;opacity:0;pointer-events:none;z-index:8;transition:opacity .22s}
+.vrm .screen{position:fixed;inset:0;display:grid;place-items:center;z-index:20;background:radial-gradient(ellipse at center,rgba(10,30,15,.25),rgba(10,20,15,.65));padding:16px}
+.vrm .card{background:#fff;border-radius:24px;padding:28px 32px;max-width:540px;width:100%;box-shadow:0 30px 80px rgba(0,0,0,.4);text-align:center;max-height:92vh;overflow:auto}
+.vrm .card h1{font-family:Impact,"Arial Black",sans-serif;font-size:44px;letter-spacing:1px;color:#1f9d3a;line-height:1}
+.vrm .card h1 span{color:#e3262b}
+.vrm .card .sub{font-weight:700;color:#555;margin:6px 0 16px}
+.vrm .card p{color:#333;line-height:1.5;margin-bottom:14px}
+.vrm .keys{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;text-align:left;font-size:14px;color:#333;background:#f3f7f4;border-radius:14px;padding:12px 16px;margin-bottom:18px}
+.vrm .keys b{background:#fff;border:1px solid #cfd8d2;border-bottom-width:3px;border-radius:6px;padding:1px 7px;font-size:12px;white-space:nowrap;justify-self:start}
+.vrm .btns{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+.vrm .btn{border:none;border-radius:14px;padding:14px 22px;font-size:17px;font-weight:800;cursor:pointer;color:#fff;background:linear-gradient(180deg,#34c759,#1f9d3a);box-shadow:0 6px 0 #167a2c;transition:transform .1s}
+.vrm .btn:active{transform:translateY(3px);box-shadow:0 3px 0 #167a2c}
+.vrm .btn.alt{background:linear-gradient(180deg,#a66bff,#6d28d9);box-shadow:0 6px 0 #4c1d95}
+.vrm .stars{font-size:46px;letter-spacing:6px;margin:6px 0}
+.vrm .receipt{font-family:"Courier New",monospace;text-align:left;background:#fffdf3;border:1px dashed #bbb;border-radius:8px;padding:12px 16px;margin:12px 0 18px;font-size:14px;color:#222}
+.vrm .receipt .row{display:flex;justify-content:space-between;gap:8px}
+.vrm .receipt .tot{border-top:1px dashed #999;margin-top:6px;padding-top:6px;font-weight:800}
+.vrm .receipt .miss{color:#c22}
+.vrm #loading{position:fixed;inset:0;display:grid;place-items:center;background:#e9f3ea;z-index:30;font-weight:800;color:#1f9d3a;font-size:20px}
+@media (max-width:760px){.vrm #listPanel{width:200px;padding:8px 10px 8px 30px}
+.vrm #listPanel h2{font-size:22px;line-height:28px}
+.vrm #listItems li{font-size:15px;line-height:24px}
+.vrm #topbar{max-width:calc(100% - 220px)}
+.vrm .pill{font-size:12px;padding:6px 10px}
+.vrm .tbtn{width:40px;height:40px;font-size:18px}
+.vrm .rbtn{width:48px;height:48px;font-size:21px}
+.vrm .stat{font-size:15px}
+.vrm #help{display:none}
+.vrm #cartHud{gap:7px}
+.vrm .card h1{font-size:34px}}
+@media (max-height:640px){.vrm .tbtn{width:36px;height:36px;font-size:16px}
+.vrm #teleMenu{gap:5px}
+.vrm #listPanel h2{font-size:22px;line-height:28px}
+.vrm #listItems li{font-size:15px;line-height:24px}}
+@media (pointer:coarse){.vrm #dpad{display:grid}
+.vrm #help{display:none}
+.vrm #teleMenu{top:40%}}
+/* Undo Tailwind preflight differences so the HUD matches the original pixel-for-pixel. */
+.vrm h1,.vrm h2{font-weight:bold}
+.vrm button{font-family:inherit}
+.vrm ol{list-style:none}
+/* Renderer switch (Three.js / React Three Fiber) */
+/* above the start screen and the loading cover so you can always switch; hidden in the headset */
+.vrm .rswitch{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:31;display:flex;gap:2px;padding:4px;pointer-events:auto}
+.vrm.xr .rswitch{display:none}
+.vrm .rswitch a{color:#cfe;text-decoration:none;font-size:13px;font-weight:800;padding:5px 11px;border-radius:999px;white-space:nowrap}
+.vrm .rswitch a:hover{background:rgba(255,255,255,.12)}
+.vrm .rswitch a.on{background:#fff;color:#123}
+.vrm .rswitch a:focus-visible{outline:2px solid #ffd54a;outline-offset:1px}
+.vrm .rswitch .short{display:none}
+/* phones: compact switch under the timer, teleport buttons nudged down to make room */
+@media (max-width:760px){.vrm .rswitch{top:98px;left:14px;transform:none;padding:3px}.vrm .rswitch a{font-size:11px;padding:4px 9px}.vrm .rswitch .long{display:none}.vrm .rswitch .short{display:inline}.vrm #teleMenu{top:calc(40% + 40px)}}

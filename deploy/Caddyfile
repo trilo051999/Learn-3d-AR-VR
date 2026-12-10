@@ -1,0 +1,9 @@
+# HTTPS in front of the app so Quest / Pico browsers allow WebXR on your LAN.
+# SITES defaults to https://localhost:8443; set e.g. SITES="https://192.168.1.20:8443"
+# in .env to reach it from a headset. Caddy issues a local certificate ("tls internal").
+{$SITES:https://localhost:8443} {
+	tls internal
+	encode gzip
+	reverse_proxy web:8080
+	header Strict-Transport-Security "max-age=31536000"
+}

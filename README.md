@@ -1,0 +1,99 @@
+# VR Market (frontend only)
+
+A WebXR supermarket lesson for Meta Quest, Pico, desktop and phones. There is no backend: it builds to static files.
+
+It contains the same marketplace twice, so the two renderers can be compared side by side:
+
+| Route    | Renderer                                                                       |
+| -------- | ------------------------------------------------------------------------------ |
+| `/three` | Plain **Three.js**: `WebGLRenderer` + `renderer.setAnimationLoop`, no R3F       |
+| `/r3f`   | **React Three Fiber**: `<Canvas>` + `useFrame`                                  |
+
+`/` opens `/three`. Use the **Three.js | React Three Fiber** switch at the top of the screen to change renderer. On phones the switch sits under the timer. It is hidden inside the headset.
+
+Both routes share one game engine, so the store, products, people, cart, rules and VR controls are identical:
+
+```
+src/
+  main.tsx               router (/three, /r3f); each renderer is lazy-loaded
+  routes/ThreeMarket.tsx plain Three.js host
+  routes/R3FMarket.tsx   React Three Fiber host
+  market/engine.ts       game + WebXR input (controllers, hands, locomotion)
+  market/builders.ts     the store: shelves, fridges, 31 products, cart, people
+  market/hud.tsx         HUD around the canvas (list, cart buttons, start, receipt)
+  market/vr-market.css
+public/xr-profiles/      self-hosted Quest / Pico controller and hand models
+```
+
+## Run locally
+
+Needs Node 20.19 or newer.
+
+```bash
+npm install
+npm run dev        # http://localhost:5173
+npm run build      # production files in dist/
+npm run preview    # serve dist/ at http://localhost:4173
+```
+
+## Run with Docker
+
+```bash
+docker compose up --build -d                    # http://localhost:8080
+docker compose --profile https up --build -d    # also https://localhost:8443
+```
+
+The image is Nginx, running unprivileged with a read-only filesystem. It applies:
+
+- SPA routing
+- a strict Content-Security-Policy
+- `Permissions-Policy: xr-spatial-tracking=(self)`
+- long-lived caching for hashed assets
+
+## Open it on a Quest or Pico headset
+
+WebXR only works over **HTTPS** (or `localhost`). There are two ways to reach it from a headset.
+
+**Option 1: on your network**
+
+1. Find your computer's LAN IP, for example `192.168.1.20`.
+2. Start the HTTPS proxy:
+   ```bash
+   SITES="https://192.168.1.20:8443" docker compose --profile https up --build -d
+   ```
+3. In the headset browser, open `https://192.168.1.20:8443/three` or `/r3f`.
+4. Accept the certificate warning. The certificate is a local, self-signed one.
+5. Tap **VR** or **AR**.
+
+**Option 2: Quest over USB**
+
+1. Connect the Quest by USB.
+2. Run `adb reverse tcp:8080 tcp:8080`.
+3. In the headset, open `http://localhost:8080`. `localhost` counts as secure, so no certificate is needed.
+
+### Controls in the headset
+
+| Control                     | Action                                    |
+| --------------------------- | ----------------------------------------- |
+| Left stick                  | Push and turn the cart                    |
+| Right stick                 | Snap-turn                                 |
+| Trigger                     | Grab a product, or press the cart buttons |
+| A / X                       | Autopilot                                 |
+| B / Y                       | Checkout                                  |
+| Grip                        | Undo                                      |
+| Look at an item and pinch   | Hand tracking                             |
+
+## Deploy to any static host
+
+Run `npm run build` and upload `dist/`. The host must:
+
+- serve over HTTPS
+- rewrite unknown paths to `/index.html`, so `/three` and `/r3f` work on refresh
+
+Examples:
+
+- **Netlify:** add a `_redirects` file with `/* /index.html 200`.
+- **Vercel:** add a rewrite of `/(.*)` to `/index.html`.
+- **S3 + CloudFront:** set a custom error response of 403/404 → `/index.html` with status 200.
+
+To host under a sub-path, build with `BASE_PATH=/vr-market/ npm run build`.

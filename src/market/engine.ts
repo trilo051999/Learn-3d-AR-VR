@@ -1,0 +1,1589 @@
+/**
+ * VR Market — game engine.
+ *
+ * Port of the game logic in `vr-market-webxr 2.html`: player rig + cart, shopping
+ * list and money limit, timer, autopilot with path-finding, checkout scanning,
+ * results, NPC shoppers, teleports, mouse/keyboard/touch input and WebXR (VR + AR)
+ * controllers. Rendering is driven by React Three Fiber (see Market.tsx), which
+ * calls `loop()` every frame — including inside an XR session.
+ */
+import * as THREE from "three";
+import { XRControllerModelFactory } from "three/examples/jsm/webxr/XRControllerModelFactory.js";
+import { XRHandModelFactory } from "three/examples/jsm/webxr/XRHandModelFactory.js";
+import {
+  CATALOG,
+  TAU,
+  angDiff,
+  buildStore,
+  clamp,
+  ease,
+  money,
+  pick,
+  rand,
+  type CanvasTex,
+  type Person,
+  type ProductKey,
+  type StoreHandles,
+} from "./builders";
+
+export type ToastKind = "" | "good" | "bad";
+export interface ListEntry {
+  key: ProductKey;
+  done: boolean;
+}
+export interface ResultsData {
+  title: string;
+  stars: number;
+  found: number;
+  listLen: number;
+  timeLeft: string;
+  rows: { label: string; amount: string; miss?: boolean }[];
+  total: string;
+  budget: string;
+  within: boolean;
+}
+export interface Section {
+  name: string;
+  icon: string;
+  x: number;
+  z: number;
+  yaw: number;
+}
+
+/** What the engine tells the React HUD. High-frequency values go through DOM refs. */
+export interface MarketUI {
+  list(entries: ListEntry[], locKey: ProductKey | null, budget: number, itemCount: string, total: string, over: boolean): void;
+  toast(msg: string, kind: ToastKind): void;
+  autoBadge(text: string | null): void;
+  autoOn(on: boolean): void;
+  results(data: ResultsData | null): void;
+  start(visible: boolean): void;
+  fade(on: boolean): void;
+  xr(on: boolean): void;
+  timer(text: string, low: boolean): void;
+  tip(content: { title: string; sub: string } | null): void;
+  tipPos(x: number, y: number): void;
+  cursor(c: string): void;
+  toggleList(): void;
+}
+
+export const SECTIONS: Section[] = [
+  { name: "Fruits", icon: "🍎", x: 8, z: -2.6, yaw: -Math.PI / 2 },
+  { name: "Vegetables", icon: "🥕", x: 8, z: -8.5, yaw: -Math.PI / 2 },
+  { name: "Produce wall", icon: "🍍", x: 16.5, z: -3, yaw: -Math.PI / 2 },
+  { name: "Drinks", icon: "🥤", x: -16, z: -3.5, yaw: Math.PI / 2 },
+  { name: "Snacks", icon: "🍪", x: -10, z: 0.5, yaw: 0 },
+  { name: "Pantry", icon: "🥫", x: -4, z: 0.5, yaw: 0 },
+  { name: "Dairy", icon: "🥛", x: -8, z: -11.8, yaw: 0 },
+  { name: "Bakery", icon: "🥖", x: 12, z: -11.8, yaw: 0 },
+  { name: "Checkout", icon: "🧾", x: 8.9, z: 5.8, yaw: Math.PI },
+];
+
+const TIME_LIMIT = 180;
+const START = { x: 0, z: 11.5, yaw: 0 };
+const EYE = 1.6;
+
+type State = "intro" | "entering" | "playing" | "checkout" | "done";
+type Pickable = THREE.Group & { userData: { key: ProductKey; stand: THREE.Vector2; restock: number } };
+type CartItem = { key: ProductKey; obj: THREE.Group; landed: boolean; _started?: boolean; _from?: THREE.Vector3 };
+type Npc = Person & { path: THREE.Vector2[]; i: number; wait: number; phase: number; browse: number };
+type UiMesh = THREE.Mesh & { userData: { action: () => void; label: string; ui: true } };
+
+interface XRHand {
+  ctrl: THREE.Group;
+  grip: THREE.Group;
+  line: THREE.Line;
+  source: XRInputSource | null;
+  buttons: boolean[];
+  standIn: THREE.Mesh;
+  model: THREE.Object3D;
+}
+
+export class MarketEngine {
+  private s: StoreHandles;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private gl: THREE.WebGLRenderer;
+  private ui: MarketUI;
+  private coarse: boolean;
+
+  // rig
+  private rig = new THREE.Group();
+  private cart: THREE.Group;
+  private head = { yaw: 0, pitch: 0 };
+  private player = { yaw: 0, vel: 0, bob: 0 };
+  private inXR = false;
+  private inAR = false;
+
+  // clipboard + in-world XR UI
+  private clip = new THREE.Group();
+  private clipTex: CanvasTex;
+  private xrUi = new THREE.Group();
+  private uiMeshes: UiMesh[] = [];
+  private statusTex: CanvasTex;
+  private board: THREE.Mesh;
+  private boardTex: CanvasTex;
+  private vrMsg = "Welcome to VR Market!";
+  private vrMsgT = 4;
+  private statusT = 0;
+
+  // people + marker
+  private npcs: Npc[] = [];
+  private cashiers: Person[] = [];
+  private marker = new THREE.Group();
+  private mcone: THREE.Mesh;
+  private mring: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
+  private markerBase = 2.5;
+
+  // navigation graph (autopilot)
+  private NODES: THREE.Vector2[] = [];
+  private EDGES: [number, number][] = [];
+
+  // game state
+  private state: State = "intro";
+  private list: ListEntry[] = [];
+  private budget = 30;
+  private total = 0;
+  private timeLeft = TIME_LIMIT;
+  private cartItems: CartItem[] = [];
+  private locKey: ProductKey | null = null;
+  private auto = { on: false, phase: "idle" as "idle" | "drive" | "face" | "grab" | "after", path: [] as THREE.Vector2[], target: null as Pickable | null, wait: 0, goal: null as "item" | "checkout" | null, onlyCheckout: false };
+  private tweens: { t: number; dur: number; fn: (k: number) => void; done?: (() => void) | null }[] = [];
+  private scanning = false;
+  private emptyWarn = 0;
+  private teleporting = false;
+  private introT = 0;
+  private trans: { t: number; fp: THREE.Vector3; fy: number; fpitch: number } | null = null;
+  private pendingDemo = false;
+  private lastTimerText = "";
+
+  // input
+  private keys: Record<string, boolean> = {};
+  private dpad: Record<string, boolean> = {};
+  private xin = { lx: 0, ly: 0, rx: 0, ry: 0, snapCD: 0 };
+  private mouse = new THREE.Vector2(9, 9);
+  private ray = new THREE.Raycaster();
+  private drag: { x: number; y: number; moved: number; touch: boolean } | null = null;
+  private hovered: Pickable | null = null;
+  private hl = new Set<THREE.Object3D>();
+  private hoverCheckT = 0;
+  private hands: XRHand[] = [];
+  private cleanup: (() => void)[] = [];
+
+  // audio
+  private actx: AudioContext | null = null;
+  private muted = false;
+  /** Scene children that existed before the engine built the store (kept on dispose). */
+  private readonly preexisting: Set<THREE.Object3D>;
+  private toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(opts: { scene: THREE.Scene; camera: THREE.PerspectiveCamera; gl: THREE.WebGLRenderer; ui: MarketUI }) {
+    this.scene = opts.scene;
+    this.camera = opts.camera;
+    this.gl = opts.gl;
+    this.ui = opts.ui;
+    this.preexisting = new Set(this.scene.children);
+    this.coarse = typeof matchMedia !== "undefined" && matchMedia("(pointer:coarse)").matches;
+
+    this.gl.shadowMap.enabled = true;
+    // three r18x folded PCFSoftShadowMap into PCFShadowMap (A-Frame 1.7 used PCFSoft).
+    this.gl.shadowMap.type = THREE.PCFShadowMap;
+    this.gl.toneMapping = THREE.ACESFilmicToneMapping;
+    this.gl.toneMappingExposure = 1.08;
+    this.gl.xr.enabled = true;
+
+    this.s = buildStore(this.scene, { coarse: this.coarse });
+    const s = this.s;
+
+    // Player rig: camera + cart (camera rotation = head pitch/yaw, like A-Frame look-controls)
+    this.scene.add(this.rig);
+    this.camera.near = 0.05;
+    this.camera.far = 200;
+    this.camera.fov = 70;
+    this.camera.updateProjectionMatrix();
+    this.camera.position.set(0, EYE, 0.3);
+    this.camera.rotation.order = "YXZ";
+    this.rig.add(this.camera);
+    this.cart = s.makeCart(true);
+    this.cart.position.set(0, 0, -0.78);
+    this.rig.add(this.cart);
+
+    /* clipboard with the list, clipped to the cart */
+    this.clipTex = s.canvasTex(256, 340, () => {});
+    this.clip.position.set(-0.36, 1.1, 0.5);
+    this.clip.rotation.set(-0.75, 0.55, 0, "YXZ");
+    this.cart.add(this.clip);
+    s.box(0.22, 0.29, 0.01, 0x8b5a2b, 0, 0, 0, this.clip);
+    const clipPaper = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.265), new THREE.MeshStandardMaterial({ map: this.clipTex, roughness: 0.9 }));
+    clipPaper.position.z = 0.006;
+    this.clip.add(clipPaper);
+    s.box(0.08, 0.025, 0.02, 0xc0c4c8, 0, 0.135, 0.01, this.clip, { metalness: 0.8 });
+
+    /* in-world XR UI (cart buttons, status screen, results board) */
+    this.xrUi.visible = false;
+    this.cart.add(this.xrUi);
+    this.uiButton("📋", "Show / hide shopping list", "#ffd968", "#f29d0b", -0.165, 1.2, 0.52, () => (this.clip.visible = !this.clip.visible));
+    this.uiButton("↩️", "Put back last item", "#b6ea6c", "#4a9a19", -0.055, 1.2, 0.52, () => this.undoLast());
+    this.uiButton("🤖", "Autopilot on / off", "#c79bff", "#6d28d9", 0.055, 1.2, 0.52, () => this.toggleAuto());
+    this.uiButton("✔️", "Go to checkout", "#62aaff", "#1248c0", 0.165, 1.2, 0.52, () => this.goCheckout());
+    SECTIONS.forEach((sec, i) =>
+      this.uiButton(sec.icon, "Teleport: " + sec.name, "#6fc0ff", "#1b67cf", -0.64, 1.52 - i * 0.082, 0.38, () => this.teleport(sec), 0.036, 0.55, -0.15),
+    );
+    this.statusTex = s.canvasTex(512, 256, () => {});
+    const statusPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.34, 0.17), new THREE.MeshBasicMaterial({ map: this.statusTex, transparent: true, toneMapped: false }));
+    statusPanel.position.set(0.47, 1.25, 0.42);
+    statusPanel.rotation.set(-0.35, -0.55, 0, "YXZ");
+    this.xrUi.add(statusPanel);
+    this.boardTex = s.canvasTex(768, 600, () => {});
+    this.board = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 0.9), new THREE.MeshBasicMaterial({ map: this.boardTex, toneMapped: false }));
+    this.board.position.set(0, 1.5, -1.8);
+    this.board.visible = false;
+    this.board.userData = { board: true };
+    this.rig.add(this.board);
+
+    /* NPC shoppers */
+    const npcDefs = [
+      { look: { shirt: 0x222222, pants: 0x4a5d7a, skin: 0xe0ac84, hair: 0x2b1d14 }, path: [[-10.9, 3], [-10.9, -10.8], [-4.9, -10.8], [-4.9, 3]] },
+      { look: { shirt: 0xf2c12e, pants: 0x222222, skin: 0x8d5a3b, hair: 0x1a1a1a, female: true }, path: [[-16.8, 2.6], [-16.8, -9.8]] },
+      { look: { shirt: 0x3a7bd5, pants: 0x2d2d2d, skin: 0xf1c7a1, hair: 0x8a5a2b, female: true }, path: [[7.2, 3], [7.2, -10.9], [17.3, -10.9], [17.3, 3]] },
+      { look: { shirt: 0xd9483b, pants: 0x3b3b4f, skin: 0xc68863, hair: 0x3a2414 }, path: [[3.2, -11.3], [-15.5, -11.3]] },
+      { look: { shirt: 0x5bb85d, pants: 0x2f4f6f, skin: 0xe8b996, hair: 0xd9b25a, female: true }, path: [[1.3, 3.2], [1.3, -9.2]] },
+    ];
+    this.npcs = npcDefs.map((d, i) => {
+      const p = s.makePerson(d.look);
+      p.g.position.set(d.path[0][0], 0, d.path[0][1]);
+      this.scene.add(p.g);
+      return { ...p, path: d.path.map((a) => new THREE.Vector2(a[0], a[1])), i: 1, wait: i * 0.7, phase: rand(0, 6), browse: 0 };
+    });
+    this.cashiers = [
+      s.makePerson({ shirt: 0xffffff, pants: 0x1f2937, skin: 0xf0c29f, hair: 0x7a4b25, basket: false, apron: true }),
+      s.makePerson({ shirt: 0xffffff, pants: 0x1f2937, skin: 0x9c6b4a, hair: 0x111111, female: true, basket: false, apron: true }),
+    ];
+    this.cashiers[0].g.position.set(11.0, 0, 9.0);
+    this.cashiers[1].g.position.set(15.5, 0, 9.0);
+    this.cashiers.forEach((c) => {
+      c.g.rotation.y = -Math.PI / 2;
+      this.scene.add(c.g);
+    });
+
+    /* locate marker */
+    this.marker.visible = false;
+    this.scene.add(this.marker);
+    this.mcone = new THREE.Mesh(new THREE.ConeGeometry(0.17, 0.38, 16), new THREE.MeshStandardMaterial({ color: 0x22dd55, emissive: 0x16a34a, emissiveIntensity: 0.9 }));
+    this.mcone.rotation.x = Math.PI;
+    this.marker.add(this.mcone);
+    this.mring = new THREE.Mesh(new THREE.RingGeometry(0.42, 0.58, 36), new THREE.MeshBasicMaterial({ color: 0x22dd55, transparent: true, opacity: 0.6, side: THREE.DoubleSide }));
+    this.mring.rotation.x = -Math.PI / 2;
+    this.scene.add(this.mring);
+    this.mring.visible = false;
+
+    /* navigation network */
+    const NX = [-16, -10, -4, 2, 8, 16.5];
+    const NZ = [4, -11.8];
+    NX.forEach((x) => NZ.forEach((z) => this.NODES.push(new THREE.Vector2(x, z))));
+    const nid = (i: number, j: number) => i * NZ.length + j;
+    NX.forEach((_, i) => this.EDGES.push([nid(i, 0), nid(i, 1)]));
+    NZ.forEach((_, j) => {
+      for (let i = 0; i < NX.length - 1; i++) this.EDGES.push([nid(i, j), nid(i + 1, j)]);
+    });
+
+    this.setupXR();
+    this.bindInput();
+
+    this.newList();
+    this.renderList();
+    this.drawStatus();
+    this.s.ceiling.visible = false;
+    this.cart.visible = false;
+  }
+
+  // =========================================================================
+  // Helpers
+  // =========================================================================
+  private uiTex(icon: string, c1: string, c2: string) {
+    return this.s.canvasTex(128, 128, (g) => {
+      const gr = g.createRadialGradient(45, 40, 6, 64, 64, 60);
+      gr.addColorStop(0, c1);
+      gr.addColorStop(1, c2);
+      g.fillStyle = "#fff";
+      g.beginPath();
+      g.arc(64, 64, 63, 0, TAU);
+      g.fill();
+      g.fillStyle = gr;
+      g.beginPath();
+      g.arc(64, 64, 56, 0, TAU);
+      g.fill();
+      g.font = '62px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif';
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillStyle = "#fff";
+      g.fillText(icon, 64, 70);
+    });
+  }
+  private uiButton(icon: string, label: string, c1: string, c2: string, x: number, y: number, z: number, action: () => void, r = 0.045, ry = 0, rx = -0.55) {
+    const m = new THREE.Mesh(new THREE.CircleGeometry(r, 32), new THREE.MeshBasicMaterial({ map: this.uiTex(icon, c1, c2), transparent: true, toneMapped: false })) as unknown as UiMesh;
+    m.position.set(x, y, z);
+    m.rotation.set(rx, ry, 0, "YXZ");
+    m.userData = { action, label, ui: true };
+    this.xrUi.add(m);
+    this.uiMeshes.push(m);
+    return m;
+  }
+  private fmtTime(sec: number) {
+    const s = Math.max(0, Math.ceil(sec));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  }
+
+  private drawStatus() {
+    const c = this.statusTex.userData.canvas;
+    const g = c.getContext("2d")!;
+    const w = c.width;
+    const h = c.height;
+    g.clearRect(0, 0, w, h);
+    g.fillStyle = "rgba(14,24,20,.88)";
+    this.s.rrect(g, 0, 0, w, h, 28);
+    g.fill();
+    g.strokeStyle = "#2fb24a";
+    g.lineWidth = 6;
+    this.s.rrect(g, 3, 3, w - 6, h - 6, 26);
+    g.stroke();
+    g.textBaseline = "middle";
+    g.fillStyle = this.timeLeft < 20 ? "#ff5a5a" : "#5ef08a";
+    g.font = "900 64px Arial Black, Impact, sans-serif";
+    g.textAlign = "left";
+    g.fillText(this.fmtTime(this.timeLeft), 26, 60);
+    const found = this.list.filter((l) => l.done).length;
+    g.textAlign = "right";
+    g.fillStyle = "#7fc4ff";
+    g.font = "bold 34px Arial";
+    g.fillText(`Items ${found}/${this.list.length}`, w - 24, 44);
+    g.fillStyle = this.total > this.budget + 1e-6 ? "#ff5a5a" : "#ffffff";
+    g.font = "bold 30px Arial";
+    g.fillText(`${money(this.total)} / ${money(this.budget)}`, w - 24, 86);
+    g.fillStyle = "#fff";
+    g.textAlign = "left";
+    g.font = "bold 28px Arial";
+    const msg = this.vrMsgT > 0 ? this.vrMsg : this.auto.on ? "🤖 Autopilot shopping…" : "Trigger: grab · Stick: push/turn";
+    const words = msg.split(" ");
+    let line = "";
+    let y = 150;
+    for (const wd of words) {
+      const t = line ? line + " " + wd : wd;
+      if (g.measureText(t).width > w - 50) {
+        g.fillText(line, 26, y);
+        line = wd;
+        y += 38;
+        if (y > 230) break;
+      } else line = t;
+    }
+    if (y <= 230) g.fillText(line, 26, y);
+    this.statusTex.needsUpdate = true;
+  }
+
+  private drawBoard(title: string, stars: number, rows: [string, string, string?][], footer: string) {
+    const c = this.boardTex.userData.canvas;
+    const g = c.getContext("2d")!;
+    const w = c.width;
+    const h = c.height;
+    g.fillStyle = "#ffffff";
+    this.s.rrect(g, 0, 0, w, h, 30);
+    g.fill();
+    g.fillStyle = "#1f9d3a";
+    g.fillRect(0, 0, w, 90);
+    g.fillStyle = "#fff";
+    g.font = "900 50px Arial Black, Impact";
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText(title, w / 2, 48);
+    g.fillStyle = "#f2a20b";
+    g.font = "60px sans-serif";
+    g.fillText("★".repeat(stars) + "☆".repeat(3 - stars), w / 2, 140);
+    g.textAlign = "left";
+    g.font = 'bold 26px "Courier New", monospace';
+    rows.slice(0, 10).forEach((r, i) => {
+      g.fillStyle = r[2] || "#222";
+      g.fillText(r[0], 50, 200 + i * 33);
+      g.textAlign = "right";
+      g.fillText(r[1], w - 50, 200 + i * 33);
+      g.textAlign = "left";
+    });
+    g.fillStyle = "#6d28d9";
+    g.font = "bold 30px Arial";
+    g.textAlign = "center";
+    g.fillText(footer, w / 2, h - 36);
+    this.boardTex.needsUpdate = true;
+  }
+
+  private drawClip() {
+    const c = this.clipTex.userData.canvas;
+    const g = c.getContext("2d")!;
+    const w = c.width;
+    const h = c.height;
+    g.fillStyle = "#fffef6";
+    g.fillRect(0, 0, w, h);
+    g.strokeStyle = "#a9c5ec";
+    g.lineWidth = 2;
+    for (let y = 70; y < h; y += 34) {
+      g.beginPath();
+      g.moveTo(0, y);
+      g.lineTo(w, y);
+      g.stroke();
+    }
+    g.strokeStyle = "#f28b8b";
+    g.beginPath();
+    g.moveTo(30, 0);
+    g.lineTo(30, h);
+    g.stroke();
+    g.fillStyle = "#e3262b";
+    g.font = "900 30px Impact, Arial Black";
+    g.textAlign = "center";
+    g.fillText("SHOPPING LIST", w / 2 + 10, 48);
+    g.textAlign = "left";
+    this.list.forEach((l, i) => {
+      const y = 64 + i * 34;
+      g.fillStyle = l.done ? "#7a9b80" : "#1638b8";
+      g.font = 'italic bold 23px "Comic Sans MS", cursive';
+      g.fillText(`${i + 1}- ${CATALOG[l.key].name}`, 38, y);
+      if (l.done) {
+        g.strokeStyle = "#2a8a3a";
+        g.lineWidth = 3;
+        g.beginPath();
+        g.moveTo(36, y - 8);
+        g.lineTo(240, y - 8);
+        g.stroke();
+      }
+    });
+    g.fillStyle = "#14a03c";
+    g.font = 'bold 20px "Comic Sans MS"';
+    g.fillText("Money limit: " + money(this.budget), 40, h - 16);
+    this.clipTex.needsUpdate = true;
+  }
+
+  // =========================================================================
+  // Game state + HUD
+  // =========================================================================
+  private newList() {
+    const secs: Record<string, ProductKey[]> = {};
+    (Object.entries(CATALOG) as [ProductKey, (typeof CATALOG)[ProductKey]][]).forEach(([k, v]) => (secs[v.sec] ||= []).push(k));
+    const names = Object.keys(secs)
+      .sort(() => Math.random() - 0.5)
+      .slice(0, 6);
+    this.list = names.map((sec) => ({ key: pick(secs[sec]), done: false }));
+    const sum = this.list.reduce((a, l) => a + CATALOG[l.key].price, 0);
+    this.budget = Math.max(15, Math.ceil((sum * 1.3) / 5) * 5);
+  }
+  private renderList() {
+    const found = this.list.filter((l) => l.done).length;
+    this.ui.list(
+      this.list.map((l) => ({ ...l })),
+      this.locKey,
+      this.budget,
+      `${this.cartItems.length} · ${found}/${this.list.length}`,
+      money(this.total),
+      this.total > this.budget + 1e-6,
+    );
+    this.drawClip();
+    this.statusT = 0;
+  }
+  private nearestInstance(key: ProductKey) {
+    let best: Pickable | null = null;
+    let bd = 1e9;
+    const p = new THREE.Vector2(this.rig.position.x, this.rig.position.z);
+    for (const r of this.s.itemsByKey[key] as Pickable[]) {
+      const d = r.userData.stand.distanceTo(p) + r.userData.stand.distanceTo(new THREE.Vector2(r.position.x, r.position.z));
+      if (d < bd) {
+        bd = d;
+        best = r;
+      }
+    }
+    return best;
+  }
+  locate(key: ProductKey) {
+    if (this.state !== "playing") return;
+    this.locKey = key;
+    this.showMarker(this.nearestInstance(key));
+    this.toast(`${CATALOG[key].icon} ${CATALOG[key].name} — follow the green arrow (${CATALOG[key].sec})`);
+    this.renderList();
+  }
+  private showMarker(root: Pickable | null) {
+    if (!root) {
+      this.marker.visible = this.mring.visible = false;
+      return;
+    }
+    this.marker.visible = this.mring.visible = true;
+    this.marker.position.set(root.position.x, 0, root.position.z);
+    this.markerBase = Math.max(root.position.y + 0.7, 2.55);
+    this.mring.position.set(root.userData.stand.x, 0.015, root.userData.stand.y);
+  }
+  private toast(msg: string, kind: ToastKind = "") {
+    this.ui.toast(msg, kind);
+    this.vrMsg = msg;
+    this.vrMsgT = 3;
+    this.statusT = 0;
+  }
+
+  /* audio */
+  initAudio() {
+    try {
+      const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.actx = this.actx || new Ctx();
+      void this.actx.resume();
+    } catch {
+      /* audio unavailable */
+    }
+  }
+  private sfx(type: "pop" | "scan" | "err" | "tele" | "click" | "win" | "lose") {
+    const actx = this.actx;
+    if (!actx || this.muted) return;
+    const t = actx.currentTime;
+    const play = (f0: number, f1: number, dur: number, wave: OscillatorType, vol: number, delay = 0) => {
+      const o = actx.createOscillator();
+      const g = actx.createGain();
+      o.type = wave;
+      o.connect(g);
+      g.connect(actx.destination);
+      o.frequency.setValueAtTime(f0, t + delay);
+      o.frequency.exponentialRampToValueAtTime(f1, t + delay + dur);
+      g.gain.setValueAtTime(0.0001, t + delay);
+      g.gain.exponentialRampToValueAtTime(vol, t + delay + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + delay + dur);
+      o.start(t + delay);
+      o.stop(t + delay + dur + 0.03);
+    };
+    if (type === "pop") play(520, 980, 0.12, "sine", 0.18);
+    else if (type === "scan") play(1650, 1650, 0.09, "square", 0.05);
+    else if (type === "err") play(220, 150, 0.2, "sawtooth", 0.08);
+    else if (type === "tele") play(300, 1100, 0.25, "sine", 0.12);
+    else if (type === "click") play(900, 700, 0.05, "sine", 0.1);
+    else if (type === "win") [523, 659, 784, 1046].forEach((f, i) => play(f, f, 0.22, "triangle", 0.15, i * 0.12));
+    else if (type === "lose") [392, 330, 262].forEach((f, i) => play(f, f * 0.98, 0.3, "triangle", 0.14, i * 0.18));
+  }
+  private buzz(hand: XRHand | undefined, v = 0.4, ms = 40) {
+    try {
+      const act = hand?.source?.gamepad?.hapticActuators?.[0] as unknown as { pulse?: (v: number, ms: number) => void } | undefined;
+      act?.pulse?.(v, ms);
+    } catch {
+      /* no haptics */
+    }
+  }
+
+  /* tweens */
+  private tween(dur: number, fn: (k: number) => void, done?: (() => void) | null, delay = 0) {
+    this.tweens.push({ t: -delay, dur, fn, done });
+  }
+  private runTweens(dt: number) {
+    for (let i = this.tweens.length - 1; i >= 0; i--) {
+      const tw = this.tweens[i];
+      tw.t += dt;
+      if (tw.t < 0) continue;
+      const k = Math.min(1, tw.t / tw.dur);
+      tw.fn(k);
+      if (k >= 1) {
+        this.tweens.splice(i, 1);
+        tw.done?.();
+      }
+    }
+  }
+
+  // =========================================================================
+  // Cart actions
+  // =========================================================================
+  private slotPos(i: number) {
+    const col = i % 3;
+    const row = Math.floor(i / 3) % 4;
+    const layer = Math.floor(i / 12);
+    return new THREE.Vector3(-0.15 + col * 0.15, 0.515 + layer * 0.17, -0.33 + row * 0.2);
+  }
+  private tryPick(root: Pickable) {
+    const key = root.userData.key;
+    const c = CATALOG[key];
+    const d = Math.hypot(root.position.x - this.rig.position.x, root.position.z - this.rig.position.z);
+    if (d > 4.3) {
+      this.toast(`Push your cart closer to grab the ${c.name}`, "bad");
+      this.sfx("err");
+      return false;
+    }
+    const obj = this.s.B[key]();
+    root.getWorldPosition(obj.position);
+    obj.rotation.y = root.rotation.y;
+    this.scene.add(obj);
+    const slot = this.slotPos(this.cartItems.length);
+    const from = obj.position.clone();
+    const r0 = obj.rotation.y;
+    const r1 = rand(-1, 1);
+    const entry: CartItem = { key, obj, landed: false };
+    this.cartItems.push(entry);
+    root.userData.restock = 0;
+    this.tween(
+      0.75,
+      (k) => {
+        const e = ease(k);
+        const to = this.cart.localToWorld(slot.clone());
+        const ctrl = from.clone().lerp(to, 0.5);
+        ctrl.y = Math.max(from.y, to.y) + 0.7;
+        const a = from.clone().lerp(ctrl, e);
+        const b = ctrl.clone().lerp(to, e);
+        obj.position.copy(a.lerp(b, e));
+        obj.rotation.y = r0 + (r1 + this.rig.rotation.y - r0) * e;
+        obj.rotation.x = Math.sin(e * Math.PI) * 0.8;
+      },
+      () => {
+        this.cart.add(obj);
+        obj.position.copy(slot);
+        obj.rotation.set(0, r1, 0);
+        entry.landed = true;
+      },
+    );
+    this.total += c.price;
+    const li = this.list.find((l) => l.key === key && !l.done);
+    if (li) {
+      li.done = true;
+      this.toast(`✔ ${c.icon} ${c.name} added  (+${money(c.price)})`, "good");
+      if (this.locKey === key) {
+        this.locKey = null;
+        this.showMarker(null);
+      }
+      if (this.list.every((l) => l.done)) setTimeout(() => this.state === "playing" && this.toast("🎉 List complete! Head to the checkout ✔", "good"), 1300);
+    } else this.toast(`${c.icon} ${c.name} is not on your list (+${money(c.price)})`, "bad");
+    if (this.total > this.budget + 1e-6) setTimeout(() => this.toast("⚠️ Over the money limit! Put something back with ↩️", "bad"), 900);
+    this.sfx("pop");
+    this.renderList();
+    return true;
+  }
+  undoLast() {
+    if (this.state !== "playing" || !this.cartItems.length) {
+      this.toast("Your cart is empty");
+      return;
+    }
+    const e = this.cartItems[this.cartItems.length - 1];
+    if (!e.landed) return;
+    this.cartItems.pop();
+    this.total -= CATALOG[e.key].price;
+    if (this.total < 1e-6) this.total = 0;
+    if (!this.cartItems.some((x) => x.key === e.key)) {
+      const l = this.list.find((l) => l.key === e.key && l.done);
+      if (l) l.done = false;
+    }
+    const obj = e.obj;
+    const p = new THREE.Vector3();
+    obj.getWorldPosition(p);
+    this.cart.remove(obj);
+    obj.position.copy(p);
+    this.scene.add(obj);
+    this.tween(
+      0.4,
+      (k) => {
+        obj.position.y = p.y + k * 0.5;
+        obj.scale.setScalar(Math.max(0.001, 1 - k));
+      },
+      () => this.scene.remove(obj),
+    );
+    this.toast(`↩️ Put back ${CATALOG[e.key].name} (−${money(CATALOG[e.key].price)})`);
+    this.sfx("tele");
+    this.renderList();
+  }
+
+  // =========================================================================
+  // Movement / collision
+  // =========================================================================
+  private fwd(yaw: number) {
+    return new THREE.Vector2(-Math.sin(yaw), -Math.cos(yaw));
+  }
+  private blocked(px: number, pz: number, yaw: number) {
+    const f = this.fwd(yaw);
+    const pts: [number, number, number][] = [
+      [px, pz, 0.3],
+      [px + f.x * 0.8, pz + f.y * 0.8, 0.4],
+      [px + f.x * 1.3, pz + f.y * 1.3, 0.3],
+    ];
+    for (const [x, z, r] of pts) {
+      if (x < -19.8 + r || x > 19.8 - r || z < -15.4 + r || z > 15.3 - r) return true;
+      for (const o of this.s.obstacles) if (x > o.minX - r && x < o.maxX + r && z > o.minZ - r && z < o.maxZ + r) return true;
+      for (const n of this.npcs) if (Math.hypot(n.g.position.x - x, n.g.position.z - z) < r + 0.25) return true;
+    }
+    return false;
+  }
+  private setYaw(y: number) {
+    if (!this.blocked(this.rig.position.x, this.rig.position.z, y) || this.blocked(this.rig.position.x, this.rig.position.z, this.player.yaw)) this.player.yaw = y;
+  }
+  private manualMove(dt: number) {
+    const k = (n: string) => this.keys[n];
+    const dp = this.dpad;
+    let f = (k("w") || k("arrowup") || dp.up ? 1 : 0) - (k("s") || k("arrowdown") || dp.down ? 1 : 0);
+    let t = (k("a") || k("arrowleft") || dp.left ? 1 : 0) - (k("d") || k("arrowright") || dp.right ? 1 : 0);
+    /* XR thumbsticks: left = push + smooth turn, right = snap turn (and push if left is idle) */
+    const dz = (v: number) => (Math.abs(v) < 0.18 ? 0 : v);
+    const xin = this.xin;
+    if (dz(xin.ly) || dz(xin.ry)) f = -(dz(xin.ly) || dz(xin.ry));
+    if (dz(xin.lx)) t = -dz(xin.lx) * 0.8;
+    xin.snapCD -= dt;
+    if (Math.abs(xin.rx) > 0.7 && xin.snapCD <= 0) {
+      this.setYaw(this.player.yaw - (Math.sign(xin.rx) * Math.PI) / 6);
+      xin.snapCD = 0.35;
+    }
+    if (t) this.setYaw(this.player.yaw + t * 1.9 * dt);
+    const target = f * (k("shift") ? 5.2 : 3.2) * (f < 0 ? 0.6 : 1);
+    this.player.vel += (target - this.player.vel) * Math.min(1, dt * 5);
+    if (Math.abs(this.player.vel) > 0.001) {
+      const v = this.fwd(this.player.yaw).multiplyScalar(this.player.vel * dt);
+      const x = this.rig.position.x;
+      const z = this.rig.position.z;
+      const was = this.blocked(x, z, this.player.yaw);
+      if (was || !this.blocked(x + v.x, z + v.y, this.player.yaw)) {
+        this.rig.position.x += v.x;
+        this.rig.position.z += v.y;
+      } else if (!this.blocked(x + v.x, z, this.player.yaw)) this.rig.position.x += v.x;
+      else if (!this.blocked(x, z + v.y, this.player.yaw)) this.rig.position.z += v.y;
+      else this.player.vel *= 0.3;
+    }
+  }
+
+  // =========================================================================
+  // Autopilot
+  // =========================================================================
+  private closestOnSeg(p: THREE.Vector2, a: THREE.Vector2, b: THREE.Vector2) {
+    const ab = b.clone().sub(a);
+    const t = clamp(p.clone().sub(a).dot(ab) / ab.lengthSq(), 0, 1);
+    return a.clone().addScaledVector(ab, t);
+  }
+  private snap(p: THREE.Vector2) {
+    let best: { d: number; q: THREE.Vector2; k: number } | null = null;
+    this.EDGES.forEach((e, k) => {
+      const q = this.closestOnSeg(p, this.NODES[e[0]], this.NODES[e[1]]);
+      const d = q.distanceTo(p);
+      if (!best || d < best.d) best = { d, q, k };
+    });
+    return best!;
+  }
+  private planPath(from: THREE.Vector2, to: THREE.Vector2) {
+    const s = this.snap(from);
+    const t = this.snap(to);
+    const N = this.NODES.length;
+    const S = N;
+    const T = N + 1;
+    const pts = [...this.NODES, s.q, t.q];
+    const adj: [number, number][][] = Array.from({ length: N + 2 }, () => []);
+    const link = (a: number, b: number) => {
+      const w = pts[a].distanceTo(pts[b]);
+      adj[a].push([b, w]);
+      adj[b].push([a, w]);
+    };
+    this.EDGES.forEach((e) => link(e[0], e[1]));
+    link(S, this.EDGES[s.k][0]);
+    link(S, this.EDGES[s.k][1]);
+    link(T, this.EDGES[t.k][0]);
+    link(T, this.EDGES[t.k][1]);
+    if (s.k === t.k) link(S, T);
+    const dist = Array(N + 2).fill(Infinity);
+    const prev = Array(N + 2).fill(-1);
+    const done = Array(N + 2).fill(false);
+    dist[S] = 0;
+    for (;;) {
+      let u = -1;
+      for (let i = 0; i < N + 2; i++) if (!done[i] && (u < 0 || dist[i] < dist[u])) u = i;
+      if (u < 0 || dist[u] === Infinity) break;
+      done[u] = true;
+      if (u === T) break;
+      for (const [v, w] of adj[u])
+        if (dist[u] + w < dist[v]) {
+          dist[v] = dist[u] + w;
+          prev[v] = u;
+        }
+    }
+    const out: THREE.Vector2[] = [];
+    for (let u = T; u !== -1; u = prev[u]) out.unshift(pts[u].clone());
+    if (to.distanceTo(out[out.length - 1]) > 0.05) out.push(to.clone());
+    return out.filter((p, i) => i === 0 || p.distanceTo(out[i - 1]) > 0.05);
+  }
+  private startAuto(onlyCheckout = false) {
+    if (this.state !== "playing") return;
+    this.auto.on = true;
+    this.auto.onlyCheckout = onlyCheckout;
+    this.ui.autoBadge(onlyCheckout ? "🧾 Driving to checkout · press any key to drive" : "🤖 AUTOPILOT · press any key to drive");
+    this.ui.autoOn(!onlyCheckout);
+    this.autoNext();
+  }
+  stopAuto() {
+    if (!this.auto.on) return;
+    this.auto.on = false;
+    this.auto.phase = "idle";
+    this.ui.autoBadge(null);
+    this.ui.autoOn(false);
+    if (!this.locKey) this.showMarker(null);
+  }
+  toggleAuto() {
+    if (this.state !== "playing") return;
+    if (this.auto.on && !this.auto.onlyCheckout) {
+      this.stopAuto();
+      this.toast("🕹️ You are driving");
+    } else {
+      this.startAuto(false);
+      this.toast("🤖 Autopilot on");
+    }
+  }
+  private autoNext() {
+    const pos = new THREE.Vector2(this.rig.position.x, this.rig.position.z);
+    const remaining = this.list.filter((l) => !l.done);
+    if (remaining.length && !this.auto.onlyCheckout) {
+      let best: Pickable | null = null;
+      let bd = 1e9;
+      for (const l of remaining)
+        for (const r of this.s.itemsByKey[l.key] as Pickable[]) {
+          const d = r.userData.stand.distanceTo(pos);
+          if (d < bd) {
+            bd = d;
+            best = r;
+          }
+        }
+      this.auto.target = best;
+      this.auto.goal = "item";
+      this.auto.path = this.planPath(pos, best!.userData.stand);
+      this.auto.phase = "drive";
+      this.showMarker(best);
+    } else {
+      this.auto.goal = "checkout";
+      this.auto.target = null;
+      this.showMarker(null);
+      this.auto.path = [...this.planPath(pos, new THREE.Vector2(8, 4)), new THREE.Vector2(8.9, 5.6), new THREE.Vector2(8.9, 8.3)];
+      this.auto.phase = "drive";
+    }
+  }
+  private autoUpdate(dt: number) {
+    const a = this.auto;
+    if (!this.inXR) this.head.yaw += (0 - this.head.yaw) * Math.min(1, dt * 2);
+    if (a.phase === "drive") {
+      const wp = a.path[0];
+      if (!wp) {
+        a.phase = "face";
+        return;
+      }
+      const dx = wp.x - this.rig.position.x;
+      const dz = wp.y - this.rig.position.z;
+      const d = Math.hypot(dx, dz);
+      if (d < 0.08) {
+        a.path.shift();
+        return;
+      }
+      const want = Math.atan2(-dx, -dz);
+      const ad = angDiff(this.player.yaw, want);
+      this.player.yaw += ad * Math.min(1, dt * 4.5);
+      const speed = Math.abs(ad) > 1.0 ? 0.35 : (this.inXR ? 2.4 : 3.4) * (1 - Math.abs(ad) * 0.55) * Math.min(1, d / 0.8 + 0.35);
+      this.player.vel = speed;
+      const step = Math.min(d, speed * dt);
+      this.rig.position.x += (dx / d) * step;
+      this.rig.position.z += (dz / d) * step;
+      if (!this.inXR) this.head.pitch += (-0.3 - this.head.pitch) * Math.min(1, dt * 2);
+    } else if (a.phase === "face") {
+      this.player.vel = 0;
+      const want = a.goal === "item" ? Math.atan2(-(a.target!.position.x - this.rig.position.x), -(a.target!.position.z - this.rig.position.z)) : Math.PI;
+      const ad = angDiff(this.player.yaw, want);
+      this.player.yaw += ad * Math.min(1, dt * 5);
+      if (a.goal === "item" && !this.inXR) {
+        const hd = Math.hypot(a.target!.position.x - this.rig.position.x, a.target!.position.z - this.rig.position.z);
+        const wantPitch = clamp(Math.atan2(a.target!.position.y - 1.6, hd - 0.3) - 0.05, -0.8, 0.2);
+        this.head.pitch += (wantPitch - this.head.pitch) * Math.min(1, dt * 4);
+      }
+      if (Math.abs(ad) < 0.04) {
+        a.phase = "grab";
+        a.wait = 0.45;
+      }
+    } else if (a.phase === "grab") {
+      a.wait -= dt;
+      if (a.wait <= 0) {
+        if (a.goal === "item") {
+          this.tryPick(a.target!);
+          a.phase = "after";
+          a.wait = 0.75;
+        } else {
+          this.stopAuto();
+          this.startScan();
+        }
+      }
+    } else if (a.phase === "after") {
+      a.wait -= dt;
+      if (a.wait <= 0) this.autoNext();
+    }
+  }
+
+  // =========================================================================
+  // Checkout scanning + results
+  // =========================================================================
+  private inCheckoutZone() {
+    const x = this.rig.position.x;
+    const z = this.rig.position.z;
+    return x > 8.2 && x < 9.6 && z > 7.0 && z < 10.4;
+  }
+  private startScan() {
+    if (this.state !== "playing") return;
+    if (!this.cartItems.length) {
+      this.toast("Your cart is empty — grab some items first!", "bad");
+      this.sfx("err");
+      return;
+    }
+    this.state = "checkout";
+    this.stopAuto();
+    this.scanning = true;
+    this.player.vel = 0;
+    this.showMarker(null);
+    this.toast("🧾 Scanning your items…");
+    const belt0 = new THREE.Vector3(9.98, 0.94, 7.4);
+    const scan = new THREE.Vector3(9.98, 0.94, 8.95);
+    const bag = new THREE.Vector3(9.98, 0.94, 9.7);
+    const items = this.cartItems.slice();
+    items.forEach((e, i) => {
+      const d0 = i * 0.55;
+      this.tween(
+        0.4,
+        (k) => {
+          if (!e._started) {
+            e._started = true;
+            const p = new THREE.Vector3();
+            e.obj.getWorldPosition(p);
+            this.cart.remove(e.obj);
+            e.obj.position.copy(p);
+            this.scene.add(e.obj);
+            e._from = p;
+          }
+          const ee = ease(k);
+          const c = e._from!.clone().lerp(belt0, 0.5);
+          c.y += 0.5;
+          const a = e._from!.clone().lerp(c, ee);
+          const b = c.clone().lerp(belt0, ee);
+          e.obj.position.copy(a.lerp(b, ee));
+        },
+        null,
+        d0,
+      );
+      this.tween(
+        0.35,
+        (k) => e.obj.position.lerpVectors(belt0, scan, k),
+        () => {
+          this.sfx("scan");
+          this.buzz(this.hands[1], 0.2, 20);
+        },
+        d0 + 0.4,
+      );
+      this.tween(
+        0.35,
+        (k) => {
+          e.obj.position.lerpVectors(scan, bag, k);
+          e.obj.scale.setScalar(Math.max(0.001, 1 - k * 0.85));
+        },
+        () => this.scene.remove(e.obj),
+        d0 + 0.75,
+      );
+    });
+    setTimeout(
+      () => {
+        this.scanning = false;
+        this.finish(false);
+      },
+      (items.length * 0.55 + 1.4) * 1000,
+    );
+  }
+  private finish(timeUp: boolean) {
+    this.state = "done";
+    this.stopAuto();
+    const found = this.list.filter((l) => l.done).length;
+    const within = this.total <= this.budget + 1e-6;
+    let stars = 0;
+    if (!timeUp) {
+      if (found === this.list.length) stars = within ? 3 : 2;
+      else if (found >= this.list.length / 2) stars = 1;
+    }
+    this.sfx(stars >= 2 ? "win" : "lose");
+    const counts: Partial<Record<ProductKey, number>> = {};
+    this.cartItems.forEach((e) => (counts[e.key] = (counts[e.key] || 0) + 1));
+    const entries = Object.entries(counts) as [ProductKey, number][];
+    const rows: ResultsData["rows"] = entries.map(([k, n]) => ({
+      label: `${CATALOG[k].icon} ${n}× ${CATALOG[k].name}${this.list.some((l) => l.key === k) ? "" : " (extra)"}`,
+      amount: money(CATALOG[k].price * n),
+    }));
+    this.list.filter((l) => !l.done).forEach((l) => rows.push({ label: `✗ missing: ${CATALOG[l.key].name}`, amount: "", miss: true }));
+    const title = timeUp ? "⏰ Time's up!" : stars === 3 ? "🏆 Perfect shop!" : stars === 2 ? "🛒 Nice shopping!" : "🧾 Checkout done";
+    this.ui.results({
+      title,
+      stars,
+      found,
+      listLen: this.list.length,
+      timeLeft: this.fmtTime(this.timeLeft),
+      rows,
+      total: money(this.total),
+      budget: money(this.budget),
+      within,
+    });
+    /* in-headset receipt board */
+    const vrRows: [string, string, string?][] = entries.map(([k, n]) => [`${n}x ${CATALOG[k].name}`, money(CATALOG[k].price * n)]);
+    this.list.filter((l) => !l.done).forEach((l) => vrRows.push([`x missing: ${CATALOG[l.key].name}`, "", "#c22"]));
+    vrRows.push(["TOTAL", money(this.total), "#000"], ["Money limit", money(this.budget) + (within ? " ✓" : " over"), within ? "#14a03c" : "#c22"]);
+    this.drawBoard(timeUp ? "Time's up!" : `Found ${found}/${this.list.length} items`, stars, vrRows, "▶ Point & pull trigger here to shop again");
+    this.board.visible = this.inXR;
+  }
+  resetGame(demo: boolean) {
+    this.cartItems.forEach((e) => e.obj.parent?.remove(e.obj));
+    this.cartItems = [];
+    this.total = 0;
+    this.timeLeft = TIME_LIMIT;
+    this.locKey = null;
+    this.showMarker(null);
+    this.newList();
+    this.renderList();
+    this.rig.position.set(START.x, 0, START.z);
+    this.player.yaw = START.yaw;
+    this.player.vel = 0;
+    if (!this.inXR) this.head.pitch = -0.3;
+    this.ui.results(null);
+    this.board.visible = false;
+    this.state = "playing";
+    if (demo) setTimeout(() => this.startAuto(false), 500);
+    this.toast("🛒 New shopping list — happy shopping!", "good");
+  }
+
+  // =========================================================================
+  // Teleport + toolbar actions
+  // =========================================================================
+  teleport(sec: Section) {
+    if (this.state !== "playing" || this.teleporting) return;
+    this.stopAuto();
+    this.sfx("tele");
+    const go = () => {
+      this.rig.position.set(sec.x, 0, sec.z);
+      this.player.yaw = sec.yaw;
+      this.player.vel = 0;
+      if (!this.inXR) {
+        this.head.pitch = -0.28;
+        this.head.yaw = 0;
+      }
+      this.toast(`${sec.icon} ${sec.name}`);
+    };
+    if (this.inXR) return go();
+    this.teleporting = true;
+    this.ui.fade(true);
+    setTimeout(() => {
+      go();
+      this.ui.fade(false);
+      this.teleporting = false;
+    }, 230);
+  }
+  goCheckout() {
+    if (this.state !== "playing") return;
+    if (this.inCheckoutZone()) this.startScan();
+    else if (!this.cartItems.length) {
+      this.toast("Your cart is empty — grab some items first!", "bad");
+      this.sfx("err");
+    } else {
+      this.startAuto(true);
+      this.toast("🧾 Driving to the checkout…");
+    }
+  }
+
+  /** On-screen d-pad (touch devices). */
+  setDpad(key: string, down: boolean) {
+    this.dpad[key] = down;
+    if (down) this.stopAuto();
+  }
+
+  // =========================================================================
+  // Input — desktop / mobile
+  // =========================================================================
+  private raycastPick(): Pickable | null {
+    this.ray.setFromCamera(this.mouse, this.camera);
+    const hits = this.ray.intersectObjects(this.s.pickMeshes, false);
+    return hits.length ? (hits[0].object.userData.root as Pickable) : null;
+  }
+  private bindInput() {
+    const cvs = this.gl.domElement;
+    const setNDC = (e: PointerEvent) => {
+      const r = cvs.getBoundingClientRect();
+      this.mouse.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+    };
+    const down = (e: PointerEvent) => {
+      this.drag = { x: e.clientX, y: e.clientY, moved: 0, touch: e.pointerType === "touch" };
+      setNDC(e);
+      cvs.setPointerCapture?.(e.pointerId);
+    };
+    const move = (e: PointerEvent) => {
+      setNDC(e);
+      this.ui.tipPos(e.clientX, e.clientY);
+      const d = this.drag;
+      if (!d) return;
+      const dx = e.clientX - d.x;
+      const dy = e.clientY - d.y;
+      d.moved += Math.abs(dx) + Math.abs(dy);
+      // Look around — same feel as A-Frame look-controls (mouse vs touch formulas).
+      if (!this.inXR && this.state !== "intro" && !this.trans) {
+        if (d.touch) {
+          this.head.yaw += ((2 * Math.PI * dx) / cvs.clientWidth) * 0.5;
+          this.head.pitch += ((2 * Math.PI * dy) / cvs.clientHeight) * 0.5;
+        } else {
+          this.head.yaw -= dx * 0.002;
+          this.head.pitch -= dy * 0.002;
+        }
+        this.head.pitch = clamp(this.head.pitch, -Math.PI / 2, Math.PI / 2);
+      }
+      d.x = e.clientX;
+      d.y = e.clientY;
+      if (d.moved > 6) this.stopAuto();
+    };
+    const up = (e: PointerEvent) => {
+      if (this.drag && this.drag.moved < 7 && this.state === "playing" && !this.inXR) {
+        setNDC(e);
+        const h = this.raycastPick();
+        if (h) {
+          this.stopAuto();
+          this.tryPick(h);
+        }
+      }
+      this.drag = null;
+    };
+    const leave = () => this.mouse.set(9, 9);
+    const keydown = (e: KeyboardEvent) => {
+      const k = e.key.toLowerCase();
+      this.keys[k] = true;
+      if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(k)) e.preventDefault();
+      if (this.state !== "playing") return;
+      if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(k)) this.stopAuto();
+      if (k === "l") this.ui.toggleList();
+      if (k === "p") this.toggleAuto();
+      if (k === "c") this.goCheckout();
+      if (k === "z") this.undoLast();
+      if (k === "m") {
+        this.muted = !this.muted;
+        this.toast(this.muted ? "🔇 Sound off" : "🔊 Sound on");
+      }
+    };
+    const keyup = (e: KeyboardEvent) => (this.keys[e.key.toLowerCase()] = false);
+    const blur = () => {
+      for (const k in this.keys) this.keys[k] = false;
+    };
+    cvs.addEventListener("pointerdown", down);
+    cvs.addEventListener("pointermove", move);
+    cvs.addEventListener("pointerup", up);
+    cvs.addEventListener("pointerleave", leave);
+    window.addEventListener("keydown", keydown);
+    window.addEventListener("keyup", keyup);
+    window.addEventListener("blur", blur);
+    this.cleanup.push(() => {
+      cvs.removeEventListener("pointerdown", down);
+      cvs.removeEventListener("pointermove", move);
+      cvs.removeEventListener("pointerup", up);
+      cvs.removeEventListener("pointerleave", leave);
+      window.removeEventListener("keydown", keydown);
+      window.removeEventListener("keyup", keyup);
+      window.removeEventListener("blur", blur);
+    });
+  }
+
+  // =========================================================================
+  // WebXR (VR + AR) — controllers with green laser pointers, like laser-controls
+  // =========================================================================
+  private setupXR() {
+    const xr = this.gl.xr;
+    // Lower detail at the edge of the lenses: cheaper rendering on Quest / Pico.
+    xr.setFoveation(1);
+    // Real controller and hand models (Meta Quest, Pico, generic hands), self-hosted
+    // under /public/xr-profiles so no CDN is needed (CSP stays 'self').
+    const controllerModels = new XRControllerModelFactory().setPath(`${import.meta.env.BASE_URL}xr-profiles`);
+    const handModels = new XRHandModelFactory().setPath(`${import.meta.env.BASE_URL}xr-profiles/generic-hand/`);
+    for (let i = 0; i < 2; i++) {
+      const ctrl = xr.getController(i);
+      const grip = xr.getControllerGrip(i);
+      const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -1)]);
+      const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0x22dd55, transparent: true, opacity: 0.85 }));
+      line.scale.z = 4.3;
+      ctrl.add(line);
+      // Simple stand-in until the real model has loaded (or for unknown controllers).
+      const body = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.03, 0.1), new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.5 }));
+      body.position.z = 0.02;
+      grip.add(body);
+      const model = controllerModels.createControllerModel(grip);
+      grip.add(model);
+      const handSpace = xr.getHand(i);
+      handSpace.add(handModels.createHandModel(handSpace, "mesh"));
+      this.rig.add(handSpace);
+      const hand: XRHand = { ctrl, grip, line, source: null, buttons: [], standIn: body, model };
+      ctrl.addEventListener("connected", (e) => {
+        hand.source = (e as unknown as { data: XRInputSource }).data;
+      });
+      ctrl.addEventListener("disconnected", () => {
+        hand.source = null;
+      });
+      ctrl.addEventListener("selectstart", () => this.xrSelect(hand));
+      ctrl.addEventListener("squeezestart", () => this.undoLast());
+      this.rig.add(ctrl);
+      this.rig.add(grip);
+      ctrl.visible = grip.visible = false;
+      this.hands.push(hand);
+    }
+    const onStart = () => this.onEnterXR();
+    const onEnd = () => this.onExitXR();
+    xr.addEventListener("sessionstart", onStart);
+    xr.addEventListener("sessionend", onEnd);
+    this.cleanup.push(() => {
+      xr.removeEventListener("sessionstart", onStart);
+      xr.removeEventListener("sessionend", onEnd);
+    });
+  }
+
+  async enterXR(mode: "immersive-vr" | "immersive-ar") {
+    const nav = navigator as Navigator & { xr?: XRSystem };
+    if (!nav.xr) return;
+    this.initAudio();
+    try {
+      const session = await nav.xr.requestSession(mode, { optionalFeatures: ["local-floor", "bounded-floor", "hand-tracking"] });
+      this.inAR = mode === "immersive-ar";
+      this.gl.xr.setReferenceSpaceType("local-floor");
+      await this.gl.xr.setSession(session);
+    } catch (err) {
+      this.toast(`Could not start ${mode === "immersive-ar" ? "AR" : "VR"}: ${(err as Error).message}`, "bad");
+    }
+  }
+
+  private onEnterXR() {
+    this.inXR = true;
+    this.ui.xr(true);
+    this.xrUi.visible = true;
+    (this.cart.userData.hands as THREE.Group).visible = false;
+    this.hands.forEach((h) => (h.ctrl.visible = h.grip.visible = true));
+    if (this.inAR) {
+      this.s.shell.visible = false;
+      this.s.ceiling.visible = false;
+      this.scene.background = null;
+      this.s.arFloor.visible = true;
+    }
+    if (this.state === "intro" || this.state === "entering") this.startNow(false);
+    if (this.state === "done") this.board.visible = true;
+    this.toast(this.inAR ? "📱 AR mode — the store is placed around you" : "🥽 VR mode — left stick pushes the cart, trigger grabs", "good");
+  }
+  private onExitXR() {
+    this.inXR = this.inAR = false;
+    this.ui.xr(false);
+    this.xrUi.visible = false;
+    (this.cart.userData.hands as THREE.Group).visible = true;
+    this.board.visible = false;
+    this.hands.forEach((h) => (h.ctrl.visible = h.grip.visible = false));
+    this.s.shell.visible = true;
+    this.s.ceiling.visible = this.state !== "intro";
+    this.scene.background = this.s.SKY;
+    this.s.arFloor.visible = false;
+    for (const k of Object.keys(this.xin) as (keyof typeof this.xin)[]) this.xin[k] = 0;
+    this.head.pitch = -0.3;
+    this.camera.position.set(0, EYE, 0.3);
+  }
+
+  private xrRay = new THREE.Raycaster();
+  private xrHit(hand: XRHand): { type: "ui"; obj: UiMesh } | { type: "board" } | { type: "pick"; obj: Pickable } | null {
+    if (!hand.ctrl.visible || !hand.source) return null;
+    hand.ctrl.updateMatrixWorld();
+    const m = hand.ctrl.matrixWorld;
+    this.xrRay.ray.origin.setFromMatrixPosition(m);
+    this.xrRay.ray.direction.set(0, 0, -1).transformDirection(m);
+    this.xrRay.far = 4.3;
+    const targets: THREE.Object3D[] = [];
+    if (this.xrUi.visible) targets.push(...this.uiMeshes);
+    if (this.board.visible) targets.push(this.board);
+    if (this.state === "playing") targets.push(...this.s.pickMeshes);
+    const hits = this.xrRay.intersectObjects(targets, false);
+    hand.line.scale.z = hits.length ? hits[0].distance : 4.3;
+    if (!hits.length) return null;
+    const o = hits[0].object;
+    if (o.userData.ui) return { type: "ui", obj: o as UiMesh };
+    if (o.userData.board) return { type: "board" };
+    return { type: "pick", obj: o.userData.root as Pickable };
+  }
+  private xrSelect(hand: XRHand) {
+    this.initAudio();
+    if (this.state === "intro" || this.state === "entering") {
+      this.startNow(false);
+      return;
+    }
+    const h = this.xrHit(hand);
+    if (!h) return;
+    this.buzz(hand, 0.5, 50);
+    if (h.type === "ui") {
+      this.sfx("click");
+      h.obj.userData.action();
+    } else if (h.type === "board") this.resetGame(false);
+    else if (this.state === "playing") {
+      this.stopAuto();
+      this.tryPick(h.obj);
+    }
+  }
+  /** Thumbsticks and A/B/X/Y buttons (xr-standard gamepad mapping). */
+  private pollGamepads() {
+    for (const hand of this.hands) {
+      const src = hand.source;
+      const gp = src?.gamepad;
+      if (!src || !gp) continue;
+      const side = src.handedness === "left" ? "l" : "r";
+      const x = gp.axes[2] ?? 0;
+      const y = gp.axes[3] ?? 0;
+      this.xin[`${side}x`] = x;
+      this.xin[`${side}y`] = y;
+      if (Math.hypot(x, y) > 0.3) this.stopAuto();
+      const pressed = (i: number) => !!gp.buttons[i]?.pressed;
+      const edge = (i: number) => pressed(i) && !hand.buttons[i];
+      if (edge(4)) this.toggleAuto(); // A / X
+      if (edge(5)) this.goCheckout(); // B / Y
+      hand.buttons = gp.buttons.map((b) => b.pressed);
+    }
+  }
+
+  // =========================================================================
+  // Start / intro
+  // =========================================================================
+  begin(demo: boolean) {
+    this.initAudio();
+    this.ui.start(false);
+    this.pendingDemo = demo;
+    this.state = "entering";
+    this.trans = { t: 0, fp: this.rig.position.clone(), fy: this.player.yaw, fpitch: this.head.pitch };
+  }
+  private startNow(demo: boolean) {
+    this.ui.start(false);
+    this.trans = null;
+    this.rig.position.set(START.x, 0, START.z);
+    this.player.yaw = START.yaw;
+    this.cart.visible = true;
+    this.s.ceiling.visible = !this.inAR;
+    this.state = "playing";
+    if (!this.inXR) this.head.pitch = -0.3;
+    if (demo) this.startAuto(false);
+    else this.locate(this.list[0].key);
+  }
+
+  // =========================================================================
+  // Main loop
+  // =========================================================================
+  private updateNPCs(dt: number, time: number) {
+    for (const n of this.npcs) {
+      const g = n.g;
+      const pd = Math.hypot(g.position.x - this.rig.position.x, g.position.z - this.rig.position.z);
+      let walking = false;
+      if (n.wait > 0) {
+        n.wait -= dt;
+        g.rotation.y += angDiff(g.rotation.y, n.browse) * Math.min(1, dt * 3);
+        n.arms[0].rotation.x += ((Math.sin(time * 2 + n.phase) > 0.6 ? -1.2 : 0) - n.arms[0].rotation.x) * Math.min(1, dt * 4);
+      } else if (pd < 1.9 && this.state === "playing") {
+        g.rotation.y += angDiff(g.rotation.y, Math.atan2(this.rig.position.x - g.position.x, this.rig.position.z - g.position.z)) * Math.min(1, dt * 3);
+      } else {
+        const tgt = n.path[n.i];
+        const dx = tgt.x - g.position.x;
+        const dz = tgt.y - g.position.z;
+        const d = Math.hypot(dx, dz);
+        if (d < 0.1) {
+          n.i = (n.i + 1) % n.path.length;
+          n.wait = rand(1.2, 3.5);
+          n.browse = g.rotation.y + ((Math.random() < 0.5 ? 1 : -1) * Math.PI) / 2;
+        } else {
+          g.rotation.y += angDiff(g.rotation.y, Math.atan2(dx, dz)) * Math.min(1, dt * 5);
+          const s = Math.min(d, 0.95 * dt);
+          g.position.x += (dx / d) * s;
+          g.position.z += (dz / d) * s;
+          walking = true;
+        }
+      }
+      if (walking) {
+        n.phase += dt * 6.5;
+        const s = Math.sin(n.phase);
+        n.legs[0].rotation.x = s * 0.5;
+        n.legs[1].rotation.x = -s * 0.5;
+        n.arms[0].rotation.x = -s * 0.4;
+        n.arms[1].rotation.x = s * 0.12;
+        g.position.y = Math.abs(Math.cos(n.phase)) * 0.025;
+      } else {
+        for (const l of n.legs) l.rotation.x *= 0.85;
+        n.arms[1].rotation.x *= 0.85;
+        g.position.y *= 0.8;
+      }
+    }
+    this.cashiers.forEach((c, i) => {
+      const busy = this.scanning && i === 0;
+      c.arms[0].rotation.x += ((busy ? -1.1 + Math.sin(time * 9) * 0.35 : Math.sin(time * 1.3 + i) * 0.05) - c.arms[0].rotation.x) * Math.min(1, dt * 6);
+      c.arms[1].rotation.x += ((busy ? -0.9 : 0) - c.arms[1].rotation.x) * Math.min(1, dt * 6);
+      c.g.rotation.y = -Math.PI / 2 + Math.sin(time * 0.6 + i * 2) * 0.15;
+    });
+  }
+  private setHL(root: THREE.Object3D, on: boolean) {
+    root.traverse((o) => {
+      if (o instanceof THREE.Mesh) {
+        (Array.isArray(o.material) ? o.material : [o.material]).forEach((m: THREE.MeshStandardMaterial) => m.emissive && m.emissive.setHex(on ? 0x2f6a1c : 0));
+      }
+    });
+  }
+
+  loop(rawDt: number, time: number) {
+    const dt = Math.min(rawDt, 0.05);
+    if (this.inXR) {
+      this.pollGamepads();
+      // Hide the stand-in box once the real controller model has loaded.
+      for (const h of this.hands) h.standIn.visible = h.model.children.length === 0;
+    }
+
+    if (this.state === "playing") {
+      if (this.auto.on) this.autoUpdate(dt);
+      else this.manualMove(dt);
+      this.timeLeft -= dt;
+      const text = "⏱ " + this.fmtTime(this.timeLeft);
+      if (text !== this.lastTimerText) {
+        this.lastTimerText = text;
+        this.ui.timer(text, this.timeLeft < 20);
+      }
+      if (this.timeLeft <= 0) {
+        this.timeLeft = 0;
+        this.finish(true);
+      } else if (!this.auto.on && this.inCheckoutZone()) {
+        if (this.cartItems.length) this.startScan();
+        else if (time - this.emptyWarn > 3) {
+          this.emptyWarn = time;
+          this.toast("Your cart is empty — grab some items first!", "bad");
+        }
+      }
+    } else if (this.state !== "intro") this.player.vel *= 0.9;
+
+    /* intro fly-around and the descent into the store */
+    if (this.state === "intro") {
+      this.introT += dt * 0.1;
+      const r = 27;
+      const x = Math.sin(this.introT) * r;
+      const z = -2 + Math.cos(this.introT) * r;
+      this.rig.position.set(x, 13.4, z);
+      this.player.yaw = Math.atan2(x, z + 2);
+      this.head.pitch = -0.5;
+    } else if (this.trans) {
+      const tr = this.trans;
+      tr.t += dt / 2.4;
+      const k = ease(Math.min(1, tr.t));
+      this.rig.position.lerpVectors(tr.fp, new THREE.Vector3(START.x, 0, START.z), k);
+      this.player.yaw = tr.fy + angDiff(tr.fy, START.yaw) * k;
+      this.head.pitch = tr.fpitch + (-0.3 - tr.fpitch) * k;
+      this.head.yaw += (0 - this.head.yaw) * k;
+      this.cart.visible = k > 0.35;
+      this.s.ceiling.visible = this.rig.position.y + 1.6 < this.s.WH - 0.1;
+      if (tr.t >= 1) {
+        this.trans = null;
+        this.state = "playing";
+        this.s.ceiling.visible = !this.inAR;
+        this.toast(this.pendingDemo ? "🤖 Autopilot is shopping your list…" : "🛒 Grab everything on your list!", "good");
+        if (this.pendingDemo) this.startAuto(false);
+        else this.locate(this.list[0].key);
+      }
+    }
+
+    this.rig.rotation.y = this.player.yaw;
+    const moving = Math.abs(this.player.vel);
+    this.player.bob += dt * moving * 3.2;
+    if (!this.inXR) {
+      this.camera.position.set(0, EYE + Math.sin(this.player.bob * 2) * 0.012 * Math.min(1, moving), 0.3);
+      this.camera.rotation.set(this.head.pitch, this.head.yaw, 0, "YXZ");
+    }
+    this.cart.position.x = Math.sin(this.player.bob * 3.1) * 0.004 * Math.min(1, moving);
+    (this.cart.userData.wheels as THREE.Mesh[]).forEach((w) => (w.rotation.x += (this.player.vel * dt) / 0.055));
+
+    this.updateNPCs(dt, time);
+    this.runTweens(dt);
+    for (const r of this.s.pickables as Pickable[])
+      if (r.userData.restock < 1) {
+        r.userData.restock = Math.min(1, r.userData.restock + dt * 1.2);
+        r.scale.setScalar(Math.max(0.001, ease(r.userData.restock)));
+      }
+
+    /* hover — mouse on desktop, laser pointers in XR */
+    this.hoverCheckT -= dt;
+    if (this.hoverCheckT <= 0) {
+      this.hoverCheckT = 0.05;
+      const now = new Set<THREE.Object3D>();
+      let label: string | null = null;
+      if (this.inXR) {
+        for (const hand of this.hands) {
+          const h = this.xrHit(hand);
+          if (!h) continue;
+          if (h.type === "pick") {
+            now.add(h.obj);
+            const c = CATALOG[h.obj.userData.key];
+            label = `${c.icon} ${c.name} ${money(c.price)} — pull trigger`;
+          } else if (h.type === "ui") {
+            now.add(h.obj);
+            label = h.obj.userData.label;
+          } else label = "Pull trigger to shop again";
+        }
+      } else if (this.state === "playing" && !this.coarse) {
+        const h = this.raycastPick();
+        if (h) now.add(h);
+        if (h !== this.hovered) {
+          this.hovered = h;
+          if (h) {
+            const c = CATALOG[h.userData.key];
+            const d = Math.hypot(h.position.x - this.rig.position.x, h.position.z - this.rig.position.z);
+            const onList = this.list.some((l) => l.key === h.userData.key && !l.done);
+            this.ui.tip({ title: `${c.icon} ${c.name} · ${money(c.price)}`, sub: `${d > 4.3 ? "too far — push closer" : "click to add to cart"}${onList ? " · ✔ on your list" : ""}` });
+            this.ui.cursor("pointer");
+          } else {
+            this.ui.tip(null);
+            this.ui.cursor("grab");
+          }
+        }
+      } else if (this.hovered) {
+        this.hovered = null;
+        this.ui.tip(null);
+      }
+      for (const o of this.hl)
+        if (!now.has(o)) {
+          if (o.userData.ui) o.scale.setScalar(1);
+          else this.setHL(o, false);
+          this.hl.delete(o);
+        }
+      for (const o of now)
+        if (!this.hl.has(o)) {
+          if (o.userData.ui) o.scale.setScalar(1.25);
+          else this.setHL(o, true);
+          this.hl.add(o);
+        }
+      if (label && this.inXR && label !== this.vrMsg) {
+        this.vrMsg = label;
+        this.vrMsgT = 0.6;
+        this.statusT = 0;
+      }
+    }
+
+    /* in-headset status screen */
+    this.vrMsgT -= dt;
+    this.statusT -= dt;
+    if (this.inXR && this.statusT <= 0) {
+      this.statusT = 0.25;
+      this.drawStatus();
+    }
+
+    if (this.marker.visible) {
+      this.marker.position.y = this.markerBase + Math.sin(time * 4) * 0.12;
+      this.mcone.rotation.y += dt * 2;
+      this.mring.material.opacity = 0.35 + Math.sin(time * 5) * 0.25;
+    }
+  }
+
+  /** Live read-only view for tests and debugging (same shape as the original's window.__market). */
+  get debug() {
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
+    const self = this;
+    return {
+      get state() {
+        return self.state;
+      },
+      list: () => self.list,
+      auto: self.auto,
+      ci: () => self.cartItems.length,
+      rig: self.rig,
+    };
+  }
+
+  dispose() {
+    this.cleanup.forEach((f) => f());
+    if (this.toastTimer) clearTimeout(this.toastTimer);
+    void this.gl.xr.getSession()?.end();
+    this.s.dispose();
+    // Take the store, rig and people out of the scene so a remount starts clean.
+    this.rig.remove(this.camera);
+    for (const o of [...this.scene.children]) if (!this.preexisting.has(o)) this.scene.remove(o);
+    this.actx?.close().catch(() => {});
+  }
+}
