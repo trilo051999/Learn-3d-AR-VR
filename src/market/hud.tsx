@@ -305,16 +305,17 @@ function Results() {
   );
 }
 
-function XRButtons() {
+/** VR (and optionally AR) entry buttons; the R3F route offers VR only. */
+function XRButtons({ ar }: { ar: boolean }) {
   const ready = useHud((s) => s.ready);
   const [modes, setModes] = useState<{ vr: boolean; ar: boolean }>({ vr: false, ar: false });
   useEffect(() => {
     const xr = (navigator as Navigator & { xr?: XRSystem }).xr;
     if (!xr || !window.isSecureContext) return;
-    Promise.all([xr.isSessionSupported("immersive-vr").catch(() => false), xr.isSessionSupported("immersive-ar").catch(() => false)]).then(([vr, ar]) =>
-      setModes({ vr, ar }),
+    Promise.all([xr.isSessionSupported("immersive-vr").catch(() => false), ar ? xr.isSessionSupported("immersive-ar").catch(() => false) : Promise.resolve(false)]).then(([vr, arOk]) =>
+      setModes({ vr, ar: arOk }),
     );
-  }, []);
+  }, [ar]);
   // Only once the store is built, so an early tap is never lost.
   if (!ready || (!modes.vr && !modes.ar)) return null;
   return (
@@ -396,14 +397,14 @@ export function MarketShell({ mode, children }: { mode: RendererMode; children: 
         W/S or ↑/↓ push the cart · A/D turn · drag to look around · click a product to put it in your cart
       </div>
       <div id="xrHint" className="hud">
-        🥽 VR / AR buttons ↘
+        {mode === "three" ? "🥽 VR / AR buttons ↘" : "🥽 VR button ↘"}
       </div>
       <Dpad />
       <div id="fade" style={{ opacity: fade ? 1 : 0 }} />
 
       <StartScreen />
       <Results />
-      <XRButtons />
+      <XRButtons ar={mode === "three"} />
 
       <div className="stage">{children}</div>
     </div>

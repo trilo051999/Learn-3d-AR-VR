@@ -11,6 +11,7 @@ import * as THREE from "three";
 import { XRControllerModelFactory } from "three/examples/jsm/webxr/XRControllerModelFactory.js";
 import { CartHands } from "./hands";
 import { RealPeople, type PersonHost } from "./people";
+import { CartGesture, DialoguePanel, DropPhysics, handCurl, jointWorld, say, type ChoiceMesh, type DriveCommand } from "./vr-plus";
 import { XRHandModelFactory } from "three/examples/jsm/webxr/XRHandModelFactory.js";
 import {
   CATALOG,
@@ -88,17 +89,26 @@ const EYE = 1.6;
 type State = "intro" | "entering" | "playing" | "checkout" | "done";
 type Pickable = THREE.Group & { userData: { key: ProductKey; stand: THREE.Vector2; restock: number } };
 type CartItem = { key: ProductKey; obj: THREE.Group; landed: boolean; _started?: boolean; _from?: THREE.Vector3 };
-type Npc = Person & { path: THREE.Vector2[]; i: number; wait: number; phase: number; browse: number; host: PersonHost };
-type UiMesh = THREE.Mesh & { userData: { action: () => void; label: string; ui: true } };
+type Npc = Person & { path: THREE.Vector2[]; i: number; wait: number; phase: number; browse: number; host: PersonHost; bumpCD?: number; name?: string };
+type UiMesh = THREE.Mesh & { userData: { action: () => void; label: string; ui: true; r?: number; w?: number; h?: number; hoverScale?: number } };
 
 interface XRHand {
   ctrl: THREE.Group;
   grip: THREE.Group;
+  /** Tracked-hand joints (when hand tracking is used instead of controllers). */
+  hs: THREE.XRHandSpace;
   line: THREE.Line;
   source: XRInputSource | null;
   buttons: boolean[];
   standIn: THREE.Mesh;
   model: THREE.Object3D;
+  /** Product held in this hand (VR+): released into the cart or dropped. */
+  held: { obj: THREE.Group; key: ProductKey; root: Pickable | null } | null;
+  /** Recent world positions of the held product, for the throw velocity. */
+  hist: { p: THREE.Vector3; t: number }[];
+  /** Button currently pressed by this hand's index finger (finger press). */
+  poking: THREE.Object3D | null;
+  pokeCD: number;
 }
 
 /** Quintic smootherstep on [0, 1]. */
@@ -230,6 +240,25 @@ export class MarketEngine {
   /** Mixamo shoppers/cashiers drawn over the built-in people (opt-in). */
   private people: RealPeople | null = null;
 
+  /*
+   * VR+ (opt-in, R3F route): seated-height calibration, finger presses, pushing the
+   * cart with your hands, grabbing products by hand with physics, bump dialogue.
+   */
+  private vrPlus = false;
+  /** Camera, controllers and hands live here, so the whole view can be raised for seated users. */
+  private view = new THREE.Group();
+  private xrClock = 0;
+  private xrStartMs = 0;
+  private heightChecked = false;
+  private gesture = new CartGesture();
+  private drive: DriveCommand | null = null;
+  private gripMarks: THREE.Mesh[] = [];
+  private physics = new DropPhysics();
+  private dialogue = new DialoguePanel();
+  private talk: { npc: Npc; start: number; replied: number; female: boolean; name: string } | null = null;
+  private dropHintShown = false;
+  private gestureHintShown = false;
+
   constructor(opts: {
     scene: THREE.Scene;
     camera: THREE.PerspectiveCamera;
@@ -239,6 +268,8 @@ export class MarketEngine {
     handGrab?: boolean;
     /** Replace the built-in people with character models (path to the models folder). */
     realPeople?: string;
+    /** VR extras: seated mode, finger presses, hand-pushed cart, hand grabbing + physics, bump dialogue. */
+    vrPlus?: boolean;
   }) {
     this.scene = opts.scene;
     this.camera = opts.camera;
@@ -265,7 +296,9 @@ export class MarketEngine {
     this.camera.updateProjectionMatrix();
     this.camera.position.set(0, EYE, 0.3);
     this.camera.rotation.order = "YXZ";
-    this.rig.add(this.camera);
+    this.vrPlus = !!opts.vrPlus;
+    this.rig.add(this.view);
+    this.view.add(this.camera);
     this.cart = s.makeCart(true);
     this.cart.position.set(0, 0, -0.78);
     this.rig.add(this.cart);
@@ -289,6 +322,19 @@ export class MarketEngine {
     this.uiButton("↩️", "Put back last item", "#b6ea6c", "#4a9a19", -0.055, 1.2, 0.52, () => this.undoLast());
     this.uiButton("🤖", "Autopilot on / off", "#c79bff", "#6d28d9", 0.055, 1.2, 0.52, () => this.toggleAuto());
     this.uiButton("✔️", "Go to checkout", "#62aaff", "#1248c0", 0.165, 1.2, 0.52, () => this.goCheckout());
+    if (this.vrPlus) {
+      this.uiButton("📏", "Recalibrate height: sit or stand, then press", "#ffe08a", "#c98a00", -0.06, 1.31, 0.49, () => this.calibrateHeight(true), 0.036);
+      this.uiButton("🚪", "Exit VR", "#ff9b9b", "#c81e1e", 0.06, 1.31, 0.49, () => void this.gl.xr.getSession()?.end(), 0.036);
+      // green rings where your hands hold the handle
+      for (let i = 0; i < 2; i++) {
+        const ring = new THREE.Mesh(new THREE.TorusGeometry(0.038, 0.007, 8, 24), new THREE.MeshBasicMaterial({ color: 0x22dd55, toneMapped: false }));
+        ring.rotation.y = Math.PI / 2;
+        ring.visible = false;
+        this.cart.add(ring);
+        this.gripMarks.push(ring);
+      }
+      this.scene.add(this.dialogue.group);
+    }
     SECTIONS.forEach((sec, i) =>
       this.uiButton(sec.icon, "Teleport: " + sec.name, "#6fc0ff", "#1b67cf", -0.64, 1.52 - i * 0.082, 0.38, () => this.teleport(sec), 0.036, 0.55, -0.15),
     );
@@ -393,7 +439,7 @@ export class MarketEngine {
     const m = new THREE.Mesh(new THREE.CircleGeometry(r, 32), new THREE.MeshBasicMaterial({ map: this.uiTex(icon, c1, c2), transparent: true, toneMapped: false })) as unknown as UiMesh;
     m.position.set(x, y, z);
     m.rotation.set(rx, ry, 0, "YXZ");
-    m.userData = { action, label, ui: true };
+    m.userData = { action, label, ui: true, r };
     this.xrUi.add(m);
     this.uiMeshes.push(m);
     return m;
@@ -717,6 +763,13 @@ export class MarketEngine {
       },
     );
     }
+    this.commitPurchase(key);
+    return true;
+  }
+
+  /** Charge for a product that went into the cart, tick the list, toasts. */
+  private commitPurchase(key: ProductKey) {
+    const c = CATALOG[key];
     this.total += c.price;
     const li = this.list.find((l) => l.key === key && !l.done);
     if (li) {
@@ -731,7 +784,6 @@ export class MarketEngine {
     if (this.total > this.budget + 1e-6) setTimeout(() => this.toast("⚠️ Over the money limit! Put something back with ↩️", "bad"), 900);
     this.sfx("pop");
     this.renderList();
-    return true;
   }
   /** Roll the cart toward `p` (world) until it is within arm's reach, stopping at shelves. */
   private startApproach(p: THREE.Vector3) {
@@ -841,9 +893,17 @@ export class MarketEngine {
       this.setYaw(this.player.yaw - (Math.sign(xin.rx) * Math.PI) / 6);
       xin.snapCD = 0.35;
     }
-    if (t) this.setYaw(this.player.yaw + t * 1.9 * dt);
-    const target = f * (k("shift") ? 5.2 : 3.2) * (f < 0 ? 0.6 : 1);
-    this.player.vel += (target - this.player.vel) * Math.min(1, dt * 5);
+    const g = this.drive;
+    if (g && g.holding && !f && !t) {
+      // pushing the cart with your hands (VR+)
+      if (g.turn) this.setYaw(this.player.yaw + g.turn * 1.2 * dt);
+      if (g.rate === Infinity) this.player.vel = 0;
+      else this.player.vel += (g.speed - this.player.vel) * Math.min(1, dt * g.rate);
+    } else {
+      if (t) this.setYaw(this.player.yaw + t * 1.9 * dt);
+      const target = f * (k("shift") ? 5.2 : 3.2) * (f < 0 ? 0.6 : 1);
+      this.player.vel += (target - this.player.vel) * Math.min(1, dt * 5);
+    }
     if (Math.abs(this.player.vel) > 0.001) {
       const v = this.fwd(this.player.yaw).multiplyScalar(this.player.vel * dt);
       const x = this.rig.position.x;
@@ -1141,6 +1201,9 @@ export class MarketEngine {
   }
   resetGame(demo: boolean) {
     this.grabHands?.reset();
+    this.hands.forEach((h) => this.releaseHeld(h, true));
+    this.physics.clear();
+    this.endTalk();
     this.approach = null;
     this.cartItems.forEach((e) => e.obj.parent?.remove(e.obj));
     this.cartItems = [];
@@ -1248,6 +1311,16 @@ export class MarketEngine {
       if (d.moved > 6) this.stopAuto();
     };
     const up = (e: PointerEvent) => {
+      if (this.drag && this.drag.moved < 7 && this.dialogue.visible && !this.inXR) {
+        setNDC(e);
+        this.ray.setFromCamera(this.mouse, this.camera);
+        const hit = this.ray.intersectObjects(this.dialogue.choiceMeshes.filter((m) => m.visible), false)[0];
+        if (hit) {
+          (hit.object as ChoiceMesh).userData.action();
+          this.drag = null;
+          return;
+        }
+      }
       if (this.drag && this.drag.moved < 7 && this.state === "playing" && !this.inXR) {
         setNDC(e);
         const h = this.raycastPick();
@@ -1264,6 +1337,11 @@ export class MarketEngine {
       this.keys[k] = true;
       if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(k)) e.preventDefault();
       if (this.state !== "playing") return;
+      if (this.dialogue.visible && ["1", "2", "3"].includes(k)) {
+        const m = this.dialogue.choiceMeshes[Number(k) - 1];
+        if (m.visible) m.userData.action();
+        return;
+      }
       if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(k)) this.stopAuto();
       if (k === "l") this.ui.toggleList();
       if (k === "p") this.toggleAuto();
@@ -1322,8 +1400,8 @@ export class MarketEngine {
       grip.add(model);
       const handSpace = xr.getHand(i);
       handSpace.add(handModels.createHandModel(handSpace, "mesh"));
-      this.rig.add(handSpace);
-      const hand: XRHand = { ctrl, grip, line, source: null, buttons: [], standIn: body, model };
+      this.view.add(handSpace);
+      const hand: XRHand = { ctrl, grip, hs: handSpace, line, source: null, buttons: [], standIn: body, model, held: null, hist: [], poking: null, pokeCD: 0 };
       ctrl.addEventListener("connected", (e) => {
         hand.source = (e as unknown as { data: XRInputSource }).data;
       });
@@ -1331,9 +1409,10 @@ export class MarketEngine {
         hand.source = null;
       });
       ctrl.addEventListener("selectstart", () => this.xrSelect(hand));
+      ctrl.addEventListener("selectend", () => this.releaseHeld(hand));
       ctrl.addEventListener("squeezestart", () => this.undoLast());
-      this.rig.add(ctrl);
-      this.rig.add(grip);
+      this.view.add(ctrl);
+      this.view.add(grip);
       ctrl.visible = grip.visible = false;
       this.hands.push(hand);
     }
@@ -1363,6 +1442,9 @@ export class MarketEngine {
 
   private onEnterXR() {
     this.inXR = true;
+    this.xrClock = 0;
+    this.xrStartMs = performance.now();
+    this.heightChecked = false;
     this.ui.xr(true);
     this.xrUi.visible = true;
     (this.cart.userData.hands as THREE.Group).visible = false;
@@ -1379,6 +1461,11 @@ export class MarketEngine {
   }
   private onExitXR() {
     this.inXR = this.inAR = false;
+    this.view.position.y = 0;
+    this.gesture.reset();
+    this.drive = null;
+    this.gripMarks.forEach((m) => (m.visible = false));
+    this.hands.forEach((h) => this.releaseHeld(h));
     this.ui.xr(false);
     this.xrUi.visible = false;
     (this.cart.userData.hands as THREE.Group).visible = true;
@@ -1403,6 +1490,7 @@ export class MarketEngine {
     this.xrRay.far = 4.3;
     const targets: THREE.Object3D[] = [];
     if (this.xrUi.visible) targets.push(...this.uiMeshes);
+    if (this.dialogue.visible) targets.push(...this.dialogue.choiceMeshes.filter((m) => m.visible));
     if (this.board.visible) targets.push(this.board);
     if (this.state === "playing") targets.push(...this.s.pickMeshes);
     const hits = this.xrRay.intersectObjects(targets, false);
@@ -1419,6 +1507,11 @@ export class MarketEngine {
       this.startNow(false);
       return;
     }
+    if (this.vrPlus && this.state === "playing") {
+      // Hands on the cart handle: closing them is gripping, not picking.
+      if (this.handOnHandle(hand)) return;
+      if (this.tryHandGrab(hand)) return;
+    }
     const h = this.xrHit(hand);
     if (!h) return;
     this.buzz(hand, 0.5, 50);
@@ -1431,6 +1524,317 @@ export class MarketEngine {
       this.tryPick(h.obj);
     }
   }
+  // =========================================================================
+  // VR+ (R3F route): seated height, finger presses, hand-pushed cart,
+  // grabbing by hand with physics, bump dialogue
+  // =========================================================================
+  private vA = new THREE.Vector3();
+  private vB = new THREE.Vector3();
+  private vC = new THREE.Vector3();
+
+  private updateVrPlus(dt: number) {
+    this.physics.update(dt);
+    this.updateTalk();
+    if (!this.inXR) {
+      this.drive = null;
+      return;
+    }
+    this.xrClock += dt;
+    // A seated (or short) user: once the headset has settled (1.5 s of real time),
+    // raise the view to standing eye level.
+    if (!this.heightChecked && performance.now() - this.xrStartMs > 1500) {
+      this.heightChecked = true;
+      if (this.camera.position.y > 0.4 && this.camera.position.y < 1.3) this.calibrateHeight(false);
+    }
+    this.pokeButtons(dt);
+    this.updateDrive(dt);
+    // throw velocity history for held products
+    for (const h of this.hands) {
+      if (!h.held) continue;
+      h.hist.push({ p: h.held.obj.getWorldPosition(new THREE.Vector3()), t: this.xrClock });
+      while (h.hist.length > 2 && this.xrClock - h.hist[0].t > 0.12) h.hist.shift();
+    }
+  }
+
+  /** Put the eyes at standing height (EYE) whatever the user's real head height. */
+  private calibrateHeight(manual: boolean) {
+    if (!this.inXR) return;
+    const head = this.camera.position.y; // head height above the real floor (view space)
+    if (head < 0.3 || head > 2.4) return;
+    this.view.position.y = clamp(EYE - head, -0.6, 1.2);
+    this.toast(
+      manual ? "📏 Height recalibrated — you now see the store at standing eye level" : "🪑 Seated mode — your view is raised to standing height. Stood up? Press 📏 on the cart.",
+      "good",
+    );
+  }
+
+  /** In-VR buttons pressed with a fingertip (hand tracking) or the tip of a controller. */
+  private pokeButtons(dt: number) {
+    const targets: UiMesh[] = [];
+    if (this.xrUi.visible) targets.push(...this.uiMeshes);
+    if (this.dialogue.visible) targets.push(...(this.dialogue.choiceMeshes.filter((m) => m.visible) as unknown as UiMesh[]));
+    for (const hand of this.hands) {
+      hand.pokeCD -= dt;
+      if (!hand.source) continue;
+      let tip: THREE.Vector3 | null;
+      if (hand.source.hand) tip = jointWorld(hand.hs, "index-finger-tip", this.vA);
+      else {
+        hand.grip.updateMatrixWorld();
+        tip = this.vA.set(0, -0.01, -0.06).applyMatrix4(hand.grip.matrixWorld);
+      }
+      if (!tip) {
+        hand.poking = null;
+        continue;
+      }
+      let touching: UiMesh | null = null;
+      for (const m of targets) {
+        if (!m.visible || !m.parent?.visible) continue;
+        const l = m.worldToLocal(this.vB.copy(tip));
+        const u = m.userData;
+        const inside = u.r ? Math.hypot(l.x, l.y) < u.r * 1.15 : Math.abs(l.x) < (u.w ?? 0) / 2 && Math.abs(l.y) < (u.h ?? 0) / 2;
+        if (inside && l.z < 0.012 && l.z > -0.04) {
+          touching = m;
+          break;
+        }
+      }
+      if (touching && touching !== hand.poking && hand.pokeCD <= 0) {
+        hand.poking = touching;
+        hand.pokeCD = 0.4;
+        this.sfx("click");
+        this.buzz(hand, 0.6, 40);
+        touching.scale.setScalar(0.88);
+        touching.userData.action();
+      } else if (!touching) hand.poking = null;
+    }
+  }
+
+  private handSample(side: "left" | "right") {
+    const h = this.hands.find((x) => x.source?.handedness === side && x.source.hand && !x.held);
+    if (!h) return { palm: null, curl: 0 };
+    const p = jointWorld(h.hs, "middle-finger-metacarpal", this.vC);
+    if (!p) return { palm: null, curl: 0 };
+    return { palm: this.cart.worldToLocal(p.clone()), curl: handCurl(h.hs) ?? 0 };
+  }
+
+  /** Hand tracking: hold the cart handle and push / pull / steer (see CartGesture). */
+  private updateDrive(dt: number) {
+    if (this.state !== "playing" || this.auto.on) {
+      this.drive = null;
+      this.gesture.reset();
+      this.gripMarks.forEach((m) => (m.visible = false));
+      return;
+    }
+    const d = (this.drive = this.gesture.update(dt, { l: this.handSample("left"), r: this.handSample("right") }));
+    (["l", "r"] as const).forEach((k, i) => {
+      const a = d.anchors[k];
+      this.gripMarks[i].visible = !!a;
+      if (a) this.gripMarks[i].position.set(clamp(a.x, -0.3, 0.3), 1.03, 0.58);
+    });
+    if (this.gesture.changed) {
+      this.sfx("click");
+      if (d.holding && !this.gestureHintShown) {
+        this.gestureHintShown = true;
+        this.toast("🛒 Holding the handle — push forward to walk (both hands = faster), pull back to stop, move your hands sideways to steer", "good");
+      }
+    }
+  }
+
+  /** Is this hand on (or right at) the cart handle? */
+  private handOnHandle(hand: XRHand) {
+    const side = hand.source?.handedness;
+    if (side === "left" && this.gesture.isHolding("l")) return true;
+    if (side === "right" && this.gesture.isHolding("r")) return true;
+    if (!hand.source?.hand) return false;
+    const p = jointWorld(hand.hs, "middle-finger-metacarpal", this.vA);
+    if (!p) return false;
+    const l = this.cart.worldToLocal(p);
+    return Math.abs(l.y - 1.07) < 0.15 && l.z > 0.4 && l.z < 0.82 && Math.abs(l.x) < 0.36;
+  }
+
+  /** Pinch / trigger right at a product: take it in the hand (shelf products and ones on the floor). */
+  private tryHandGrab(hand: XRHand) {
+    if (hand.held || !hand.source) return false;
+    let pt: THREE.Vector3 | null = null;
+    if (hand.source.hand) {
+      const a = jointWorld(hand.hs, "index-finger-tip", this.vA);
+      const b = jointWorld(hand.hs, "thumb-tip", this.vB);
+      if (a && b) pt = a.add(b).multiplyScalar(0.5);
+    } else pt = hand.grip.getWorldPosition(this.vA);
+    if (!pt) return false;
+
+    let best: { kind: "floor"; obj: THREE.Group } | { kind: "shelf"; root: Pickable } | null = null;
+    let bestD = 0.06; // how close (beyond the product's own size) counts as "at" it
+    for (const b of this.physics.bodies) {
+      const c = b.obj.getWorldPosition(this.vC);
+      const d = c.distanceTo(pt) - 0.08;
+      if (d < bestD) (bestD = d), (best = { kind: "floor", obj: b.obj as THREE.Group });
+    }
+    for (const r of this.s.pickables as Pickable[]) {
+      if (r.userData.restock < 1) continue;
+      let cw = r.userData.cw as { c: THREE.Vector3; r: number } | undefined;
+      if (!cw) {
+        const box = new THREE.Box3().setFromObject(r);
+        cw = { c: box.getCenter(new THREE.Vector3()), r: box.getSize(new THREE.Vector3()).length() / 2 };
+        r.userData.cw = cw;
+      }
+      const d = cw.c.distanceTo(pt) - cw.r * 0.7;
+      if (d < bestD) (bestD = d), (best = { kind: "shelf", root: r });
+    }
+    if (!best) return false;
+    this.stopAuto();
+
+    let obj: THREE.Group;
+    let key: ProductKey;
+    let root: Pickable | null = null;
+    if (best.kind === "floor") {
+      obj = best.obj;
+      this.physics.take(obj);
+      obj.scale.setScalar(1);
+      key = obj.userData.key as ProductKey;
+    } else {
+      root = best.root;
+      key = root.userData.key;
+      obj = this.s.B[key]();
+      obj.userData.key = key;
+      root.getWorldPosition(obj.position);
+      obj.rotation.y = root.rotation.y;
+      this.scene.add(obj);
+      root.userData.restock = -1e9; // shelf refills once the product has left the hand
+      root.scale.setScalar(0.001);
+    }
+    const holder = hand.source.hand ? ((hand.hs.joints as unknown as Record<string, THREE.Object3D>)["wrist"] ?? hand.hs) : hand.grip;
+    holder.updateMatrixWorld(true);
+    holder.attach(obj);
+    hand.held = { obj, key, root };
+    hand.hist = [];
+    this.buzz(hand, 0.5, 40);
+    this.sfx("click");
+    const c = CATALOG[key];
+    this.vrMsg = `${c.icon} ${c.name} ${money(c.price)} — let go over your cart to buy it`;
+    this.vrMsgT = 1.5;
+    this.statusT = 0;
+    return true;
+  }
+
+  /** Let go of a held product: into the cart if it's over the basket, otherwise it falls. */
+  private releaseHeld(hand: XRHand, discard = false) {
+    const h = hand.held;
+    if (!h) return;
+    hand.held = null;
+    const obj = h.obj;
+    this.scene.attach(obj);
+    if (discard || this.state !== "playing") {
+      obj.parent?.remove(obj);
+      if (h.root) h.root.userData.restock = 0;
+      return;
+    }
+    if (h.root) h.root.userData.restock = 0;
+    const lp = this.cart.worldToLocal(obj.getWorldPosition(new THREE.Vector3()));
+    const overCart = Math.abs(lp.x) < 0.38 && lp.y > 0.35 && lp.y < 1.45 && lp.z > -0.65 && lp.z < 0.55;
+    if (overCart) {
+      const slot = this.slotPos(this.cartItems.length);
+      const entry: CartItem = { key: h.key, obj, landed: false };
+      this.cartItems.push(entry);
+      this.cart.attach(obj);
+      const from = obj.position.clone();
+      const q0 = obj.quaternion.clone();
+      const q1 = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, rand(-1, 1), 0));
+      this.tween(
+        0.3,
+        (k) => {
+          const e = ease(k);
+          obj.position.lerpVectors(from, slot, e);
+          obj.quaternion.slerpQuaternions(q0, q1, e);
+        },
+        () => {
+          obj.position.copy(slot);
+          obj.quaternion.copy(q1);
+          entry.landed = true;
+        },
+      );
+      this.commitPurchase(h.key);
+      return;
+    }
+    // Not over the cart: physics. Throw velocity from the last ~0.1 s of hand movement.
+    const vel = new THREE.Vector3();
+    if (hand.hist.length >= 2) {
+      const a = hand.hist[0];
+      const b = hand.hist[hand.hist.length - 1];
+      if (b.t > a.t) vel.subVectors(b.p, a.p).divideScalar(b.t - a.t);
+    }
+    this.physics.add(obj, vel, () => obj.parent?.remove(obj));
+    this.sfx("err");
+    if (!this.dropHintShown) {
+      this.dropHintShown = true;
+      this.toast("Dropped! It goes back on the shelf. Let go of products over your cart to buy them.", "bad");
+    }
+  }
+
+  // ---- bumping into shoppers ---------------------------------------------
+  private static NPC_NAMES = ["Mr. Patel", "Aisha", "Sofia", "Mr. Okafor", "Emma"];
+
+  /** Did the player's body or cart run into a shopper standing at `p`? */
+  private bumped(p: THREE.Vector3) {
+    if (Math.abs(this.player.vel) < 0.2) return false;
+    const r = this.rig.position;
+    const f = this.fwd(this.player.yaw);
+    // distance from the person to the line from your body to the cart's nose (1.45 m ahead)
+    const t = clamp((p.x - r.x) * f.x + (p.z - r.z) * f.y, 0, 1.45);
+    const d = Math.hypot(p.x - (r.x + f.x * t), p.z - (r.z + f.y * t));
+    return d < 0.55;
+  }
+
+  private startBump(n: Npc) {
+    this.player.vel = -0.6; // bounce back a little
+    n.bumpCD = 14;
+    const idx = this.npcs.indexOf(n);
+    const name = MarketEngine.NPC_NAMES[idx] ?? "Shopper";
+    const female = n.host.female;
+    const line = pick(["Whoa! Careful with that cart!", "Oops — you bumped right into me!", "Hey! Watch where you're going!"]);
+    this.talk = { npc: n, start: performance.now(), replied: 0, female, name };
+    this.sfx("err");
+    if (!this.muted) say(line, female);
+    const want = this.list.find((l) => !l.done);
+    const reply = (text: string) => {
+      if (!this.talk) return;
+      this.dialogue.show(`💬 ${name}`, text, []);
+      this.talk.replied = performance.now(); // closes on its own after the reply (see updateTalk)
+      if (!this.muted) say(text, female);
+    };
+    const choices = [
+      { text: "Sorry, my mistake!", pick: () => reply("No harm done. Happy shopping!") },
+      ...(want
+        ? [
+            {
+              text: `Excuse me, where is the ${CATALOG[want.key].name.toLowerCase()}?`,
+              pick: () => {
+                reply(`The ${CATALOG[want.key].name.toLowerCase()}? Over there — just follow the green arrow!`);
+                this.locate(want.key);
+              },
+            },
+          ]
+        : []),
+      { text: "You walked into me!", pick: () => reply("Hmph. Let's both watch where we're going.") },
+    ];
+    this.dialogue.show(`💬 ${name}`, line, choices);
+    this.dialogue.place(this.camera);
+  }
+
+  private updateTalk() {
+    if (!this.talk) return;
+    this.dialogue.place(this.camera);
+    // Real time, so it reads the same at any frame rate: the reply stays up 3.5 s;
+    // with no answer the conversation ends after 15 s.
+    const now = performance.now();
+    if ((this.talk.replied && now - this.talk.replied > 3500) || now - this.talk.start > 15000) this.endTalk();
+  }
+
+  private endTalk() {
+    if (this.talk) this.talk.npc.wait = 1.2;
+    this.talk = null;
+    this.dialogue.hide();
+  }
+
   /** Thumbsticks and A/B/X/Y buttons (xr-standard gamepad mapping). */
   private pollGamepads() {
     for (const hand of this.hands) {
@@ -1482,6 +1886,19 @@ export class MarketEngine {
       const g = n.g;
       const pd = Math.hypot(g.position.x - this.rig.position.x, g.position.z - this.rig.position.z);
       let walking = false;
+      if (this.vrPlus) {
+        n.bumpCD = Math.max(0, (n.bumpCD ?? 0) - dt);
+        if (this.talk?.npc === n) {
+          // stand still, face the player, until the conversation ends
+          g.rotation.y += angDiff(g.rotation.y, Math.atan2(this.rig.position.x - g.position.x, this.rig.position.z - g.position.z)) * Math.min(1, dt * 5);
+          n.host.walking = false;
+          continue;
+        }
+        if (this.state === "playing" && !this.talk && n.bumpCD <= 0 && this.bumped(g.position)) {
+          this.startBump(n);
+          continue;
+        }
+      }
       if (n.wait > 0) {
         n.wait -= dt;
         g.rotation.y += angDiff(g.rotation.y, n.browse) * Math.min(1, dt * 3);
@@ -1540,6 +1957,7 @@ export class MarketEngine {
     this.grabHands?.update(dt);
     this.people?.update(dt);
     this.updateApproach(dt * (this.grabHands?.speed ?? 1));
+    if (this.vrPlus) this.updateVrPlus(dt);
     if (this.inXR) {
       this.pollGamepads();
       // Hide the stand-in box once the real controller model has loaded.
@@ -1698,7 +2116,7 @@ export class MarketEngine {
         }
       for (const o of now)
         if (!this.hl.has(o)) {
-          if (o.userData.ui) o.scale.setScalar(1.25);
+          if (o.userData.ui) o.scale.setScalar((o.userData.hoverScale as number | undefined) ?? 1.25);
           else this.setHL(o, true);
           this.hl.add(o);
         }
@@ -1757,6 +2175,40 @@ export class MarketEngine {
       },
       handBusy: () => !!self.grabHands?.busy,
       handSpeed: (f: number) => self.grabHands && (self.grabHands.speed = f),
+      /** VR+ test hooks (positions are in headset/reference space, i.e. the view group). */
+      vr: {
+        viewY: () => self.view.position.y,
+        head: () => self.camera.position.toArray(),
+        buttons: () =>
+          self.uiMeshes.map((m) => ({ label: m.userData.label, p: self.view.worldToLocal(m.getWorldPosition(new THREE.Vector3())).toArray(), n: self.view.worldToLocal(m.localToWorld(new THREE.Vector3(0, 0, 1))).sub(self.view.worldToLocal(m.getWorldPosition(new THREE.Vector3()))).toArray() })),
+        joint: (side: string, name: string) => {
+          const h = self.hands.find((x) => x.source?.handedness === side);
+          const p = h && jointWorld(h.hs, name, new THREE.Vector3());
+          return p ? self.view.worldToLocal(p).toArray() : null;
+        },
+        toView: (x: number, y: number, z: number) => self.view.worldToLocal(new THREE.Vector3(x, y, z)).toArray(),
+        cartToView: (x: number, y: number, z: number) => self.view.worldToLocal(self.cart.localToWorld(new THREE.Vector3(x, y, z))).toArray(),
+        drive: () => self.drive && { holding: self.drive.holding, speed: self.drive.speed, turn: self.drive.turn, rate: self.drive.rate },
+        vel: () => self.player.vel,
+        setYaw: (y: number) => self.setYaw(y),
+        yaw: () => self.player.yaw,
+        held: () => self.hands.map((h) => h.held?.key ?? null),
+        bodies: () => self.physics.bodies.map((b) => b.obj.position.y),
+        talk: () => (self.talk ? { name: self.talk.name, open: self.dialogue.visible } : null),
+        choices: () => self.dialogue.choiceMeshes.filter((m) => m.visible).map((m) => ({ label: m.userData.label, p: self.view.worldToLocal(m.getWorldPosition(new THREE.Vector3())).toArray() })),
+        nearestProduct: () => {
+          let best: number[] | null = null;
+          let bd = 1e9;
+          const eye = self.camera.getWorldPosition(new THREE.Vector3());
+          for (const r of self.s.pickables as Pickable[]) {
+            const c = new THREE.Box3().setFromObject(r).getCenter(new THREE.Vector3());
+            const d = c.distanceTo(eye);
+            if (d < bd) (bd = d), (best = [...self.view.worldToLocal(c).toArray(), d]);
+          }
+          return { p: best, key: null };
+        },
+        npcs: () => self.npcs.map((n) => [n.g.position.x, n.g.position.z]),
+      },
       /** Test hook: point the head (desktop). */
       look: (pitch: number, yaw: number) => ((self.head.pitch = pitch), (self.head.yaw = yaw)),
     };
@@ -1764,6 +2216,8 @@ export class MarketEngine {
 
   dispose() {
     this.grabHands?.dispose();
+    this.dialogue.dispose();
+    this.scene.remove(this.dialogue.group);
     this.people?.dispose();
     this.cleanup.forEach((f) => f());
     if (this.toastTimer) clearTimeout(this.toastTimer);

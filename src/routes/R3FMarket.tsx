@@ -24,7 +24,7 @@ function EngineHost() {
   const { scene, camera, gl } = useThree();
   const engine = useRef<MarketEngine | null>(null);
   useEffect(() => {
-    const e = new MarketEngine({ scene, camera: camera as THREE.PerspectiveCamera, gl, ui: makeUi(), handGrab: true, realPeople: `${import.meta.env.BASE_URL}models/people/` });
+    const e = new MarketEngine({ scene, camera: camera as THREE.PerspectiveCamera, gl, ui: makeUi(), handGrab: true, vrPlus: true, realPeople: `${import.meta.env.BASE_URL}models/people/` });
     engine.current = e;
     attachEngine(e);
     return () => {

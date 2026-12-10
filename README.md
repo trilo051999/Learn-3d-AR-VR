@@ -16,6 +16,19 @@ The R3F version also has extra realism:
 - **People:** shoppers and cashiers are Mixamo characters (Soldier, Michelle) with walk and idle animations. Michelle reuses the Soldier's animations through a world-space retarget. See `public/models/people/LICENSE.md`.
 - **Rendering:** soft room reflections, ambient occlusion, light bloom, SMAA and neutral tone mapping. Post-processing turns off automatically inside a headset.
 
+### VR extras (R3F route)
+
+| Feature | How it works |
+| --- | --- |
+| **Seated mode** | About 1.5 s after entering VR, if your head is below 1.3 m (sitting, or a child), the view is raised to standing eye level (1.6 m). **📏** on the cart recalibrates: sit or stand, then press it. |
+| **Finger presses** | Every button on the cart can be pressed with a fingertip (hand tracking) or the tip of a controller. Pinch and trigger still work with the pointer. |
+| **Exit VR** | **🚪** on the cart ends the VR session. The R3F route offers VR only (no AR). |
+| **Push the cart with your hands** | Close your hand on the handle. Push forward with both hands to walk (1.35 m/s) or one hand to walk slowly (0.55 m/s). Pull back to stop: gently to slow down, sharply to stop at once. Move your hands left or right to steer. Green rings show where you're holding. These values are a prototype: tune `WALK`, `SLOW`, the dead zones and the turn gains in `src/market/vr-plus.ts` after testing on a headset. |
+| **Grab by hand** | Pinch (or pull the trigger) right at a product to take it in your hand. Let go over the cart to buy it. Let go anywhere else and it falls with gravity, bounces and rolls to a stop. A few seconds later it's cleared, and the shelf restocks. You can also pick items back up off the floor. |
+| **Bumping into shoppers** | Running into someone stops the cart and opens a subtitle with 2–3 replies. In VR, choose one by pointing or with a finger press; on desktop, click it or press 1–3. Asking where an item is shows you the way. The shopper's line is also read aloud with the browser's built-in voice (M mutes it). |
+
+Not covered yet: dropped products only collide with the floor (not shelves or the cart), and the hand-pushed cart has only been tested in the Quest emulator.
+
 `/` opens `/three`. Use the **Three.js | React Three Fiber** switch at the top of the screen to change renderer. On phones the switch sits under the timer. It is hidden inside the headset.
 
 Both routes share one game engine, so the store, products, people, cart, rules and VR controls are identical:
@@ -29,6 +42,7 @@ src/
   market/builders.ts     the store: shelves, fridges, 31 products, cart, people
   market/hands.ts        arms, hands and the grab-to-cart animation (R3F route)
   market/people.ts       animated character models for shoppers/cashiers (R3F route)
+  market/vr-plus.ts      VR extras: hand-pushed cart, drop physics, bump dialogue (R3F route)
   market/hud.tsx         HUD around the canvas (list, cart buttons, start, receipt)
   market/vr-market.css
 public/xr-profiles/      self-hosted Quest / Pico controller and hand models
