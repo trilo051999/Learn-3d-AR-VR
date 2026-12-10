@@ -29,7 +29,7 @@ The R3F version also has extra realism:
 
 Not covered yet: dropped products only collide with the floor (not shelves or the cart), and the hand-pushed cart has only been tested in the Quest emulator.
 
-`/` opens `/three`. Use the **Three.js | React Three Fiber** switch at the top of the screen to change renderer. On phones the switch sits under the timer. It is hidden inside the headset.
+`/` opens `/r3f`. Use the **Three.js | React Three Fiber** switch at the top of the screen to change renderer. On phones the switch sits under the timer. It is hidden inside the headset.
 
 Both routes share one game engine, so the store, products, people, cart, rules and VR controls are identical:
 

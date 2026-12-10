@@ -10,10 +10,10 @@ const loading = <div style={{ position: "fixed", inset: 0, display: "grid", plac
 
 const router = createBrowserRouter(
   [
-    { path: "/", element: <Navigate to="/three" replace /> },
+    { path: "/", element: <Navigate to="/r3f" replace /> },
     { path: "/three", element: <Suspense fallback={loading}><ThreeMarket /></Suspense> },
     { path: "/r3f", element: <Suspense fallback={loading}><R3FMarket /></Suspense> },
-    { path: "*", element: <Navigate to="/three" replace /> },
+    { path: "*", element: <Navigate to="/r3f" replace /> },
   ],
   { basename: import.meta.env.BASE_URL.replace(/\/$/, "") || "/" },
 );
