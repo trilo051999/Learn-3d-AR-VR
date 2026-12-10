@@ -9,6 +9,13 @@ It contains the same marketplace twice, so the two renderers can be compared sid
 | `/three` | Plain **Three.js**: `WebGLRenderer` + `renderer.setAnimationLoop`, no R3F       |
 | `/r3f`   | **React Three Fiber**: `<Canvas>` + `useFrame`                                  |
 
+The R3F version also has extra realism:
+
+- **Shopper's body:** realistic hands (the WebXR hand model, with every finger joint posed in code) on arms attached at the shoulders, with elbows placed by a two-bone arm solver. The hand can never be further from the shoulder than a real arm reaches.
+- **Hand grab:** when you pick a product, the cart rolls closer if needed. The shopper steps out beside the cart, leaning in or crouching for low bins. The right hand reaches and closes its fingers around the product (fruit from above, shelf items side-on), carries it into the cart and returns to the handle. The view turns toward the product during the grab. In VR your own controllers or hands do the grabbing, so this animation is used on desktop and phones only.
+- **People:** shoppers and cashiers are Mixamo characters (Soldier, Michelle) with walk and idle animations. Michelle reuses the Soldier's animations through a world-space retarget. See `public/models/people/LICENSE.md`.
+- **Rendering:** soft room reflections, ambient occlusion, light bloom, SMAA and neutral tone mapping. Post-processing turns off automatically inside a headset.
+
 `/` opens `/three`. Use the **Three.js | React Three Fiber** switch at the top of the screen to change renderer. On phones the switch sits under the timer. It is hidden inside the headset.
 
 Both routes share one game engine, so the store, products, people, cart, rules and VR controls are identical:
@@ -20,9 +27,12 @@ src/
   routes/R3FMarket.tsx   React Three Fiber host
   market/engine.ts       game + WebXR input (controllers, hands, locomotion)
   market/builders.ts     the store: shelves, fridges, 31 products, cart, people
+  market/hands.ts        arms, hands and the grab-to-cart animation (R3F route)
+  market/people.ts       animated character models for shoppers/cashiers (R3F route)
   market/hud.tsx         HUD around the canvas (list, cart buttons, start, receipt)
   market/vr-market.css
 public/xr-profiles/      self-hosted Quest / Pico controller and hand models
+public/models/people/    optimized Mixamo characters (see LICENSE.md there)
 ```
 
 ## Run locally

@@ -9,6 +9,8 @@
  */
 import * as THREE from "three";
 import { XRControllerModelFactory } from "three/examples/jsm/webxr/XRControllerModelFactory.js";
+import { CartHands } from "./hands";
+import { RealPeople, type PersonHost } from "./people";
 import { XRHandModelFactory } from "three/examples/jsm/webxr/XRHandModelFactory.js";
 import {
   CATALOG,
@@ -86,7 +88,7 @@ const EYE = 1.6;
 type State = "intro" | "entering" | "playing" | "checkout" | "done";
 type Pickable = THREE.Group & { userData: { key: ProductKey; stand: THREE.Vector2; restock: number } };
 type CartItem = { key: ProductKey; obj: THREE.Group; landed: boolean; _started?: boolean; _from?: THREE.Vector3 };
-type Npc = Person & { path: THREE.Vector2[]; i: number; wait: number; phase: number; browse: number };
+type Npc = Person & { path: THREE.Vector2[]; i: number; wait: number; phase: number; browse: number; host: PersonHost };
 type UiMesh = THREE.Mesh & { userData: { action: () => void; label: string; ui: true } };
 
 interface XRHand {
@@ -98,6 +100,12 @@ interface XRHand {
   standIn: THREE.Mesh;
   model: THREE.Object3D;
 }
+
+/** Quintic smootherstep on [0, 1]. */
+const smooth01 = (t: number) => {
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  return t * t * t * (t * (t * 6 - 15) + 10);
+};
 
 export class MarketEngine {
   private s: StoreHandles;
@@ -177,7 +185,61 @@ export class MarketEngine {
   private readonly preexisting: Set<THREE.Object3D>;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(opts: { scene: THREE.Scene; camera: THREE.PerspectiveCamera; gl: THREE.WebGLRenderer; ui: MarketUI }) {
+  /** Jointed hands that reach for products and place them in the cart (opt-in). */
+  private grabHands: CartHands | null = null;
+  /** Cart glides up to a product that is out of arm's reach while the hand goes for it. */
+  private focusV = new THREE.Vector3();
+  /** Body step for the current grab: product world position and planned eye offset (x, crouch, z). */
+  private stepFor = -1;
+  private stepWorld = new THREE.Vector3();
+  private stepPlan = new THREE.Vector3();
+  /**
+   * Where the eyes go (rig space) so the right shoulder is within arm's reach of the
+   * product: straight toward it, or out beside the cart if that would walk into the
+   * cart. y = how much to crouch for low products.
+   */
+  private planStep(out: THREE.Vector3) {
+    const P = this.rig.worldToLocal(this.v3a.copy(this.stepWorld));
+    const dx = P.x;
+    const dz = P.z - 0.3;
+    const dh = Math.hypot(dx, dz) || 1;
+    const want = Math.max(0, dh - 0.62);
+    let x = (dx / dh) * want;
+    let z = 0.3 + (dz / dh) * want;
+    // The cart occupies x -0.42..0.42, z -1.42..-0.12 in rig space; keep the body (r 0.22) out of it.
+    if (want > 0.05 && Math.abs(x) < 0.64 && z < 0.1 && z > -1.64) {
+      x = P.x >= -0.05 ? 0.64 : -0.64;
+      // from beside the cart, step forward only as far as needed
+      const sx = P.x - (x + 0.185);
+      const reachZ = Math.sqrt(Math.max(0, 0.6 * 0.6 - sx * sx));
+      z = Math.min(0.3, P.z + reachZ);
+    }
+    // Stand a little to the left of the line to the product, so the right arm comes in
+    // from the side of the view instead of hiding the hand.
+    if (want > 0.05) {
+      x += (dz / dh) * 0.14;
+      z -= (dx / dh) * 0.14;
+    }
+    const crouch = clamp((1.15 - P.y) / 0.85, 0, 1) * 0.36;
+    return out.set(x, crouch, z);
+  }
+  private v3a = new THREE.Vector3();
+  private focusAim = { yaw: 0, pitch: 0 };
+  private approach: { fx: number; fz: number; tx: number; tz: number; t: number; dur: number } | null = null;
+
+  /** Mixamo shoppers/cashiers drawn over the built-in people (opt-in). */
+  private people: RealPeople | null = null;
+
+  constructor(opts: {
+    scene: THREE.Scene;
+    camera: THREE.PerspectiveCamera;
+    gl: THREE.WebGLRenderer;
+    ui: MarketUI;
+    /** Jointed hands that reach, grab and place products in the cart. */
+    handGrab?: boolean;
+    /** Replace the built-in people with character models (path to the models folder). */
+    realPeople?: string;
+  }) {
     this.scene = opts.scene;
     this.camera = opts.camera;
     this.gl = opts.gl;
@@ -207,6 +269,7 @@ export class MarketEngine {
     this.cart = s.makeCart(true);
     this.cart.position.set(0, 0, -0.78);
     this.rig.add(this.cart);
+    if (opts.handGrab) this.grabHands = new CartHands(this.cart, this.cart.userData.hands as THREE.Group, `${import.meta.env.BASE_URL}xr-profiles/generic-hand/`);
 
     /* clipboard with the list, clipped to the cart */
     this.clipTex = s.canvasTex(256, 340, () => {});
@@ -253,7 +316,8 @@ export class MarketEngine {
       const p = s.makePerson(d.look);
       p.g.position.set(d.path[0][0], 0, d.path[0][1]);
       this.scene.add(p.g);
-      return { ...p, path: d.path.map((a) => new THREE.Vector2(a[0], a[1])), i: 1, wait: i * 0.7, phase: rand(0, 6), browse: 0 };
+      const host: PersonHost = { g: p.g, female: !!d.look.female, walking: false };
+      return { ...p, path: d.path.map((a) => new THREE.Vector2(a[0], a[1])), i: 1, wait: i * 0.7, phase: rand(0, 6), browse: 0, host };
     });
     this.cashiers = [
       s.makePerson({ shirt: 0xffffff, pants: 0x1f2937, skin: 0xf0c29f, hair: 0x7a4b25, basket: false, apron: true }),
@@ -265,6 +329,11 @@ export class MarketEngine {
       c.g.rotation.y = -Math.PI / 2;
       this.scene.add(c.g);
     });
+    if (opts.realPeople)
+      this.people = new RealPeople(
+        [...this.npcs.map((n) => n.host), { g: this.cashiers[0].g, female: false, walking: false }, { g: this.cashiers[1].g, female: true, walking: false }],
+        opts.realPeople,
+      );
 
     /* locate marker */
     this.marker.visible = false;
@@ -613,6 +682,19 @@ export class MarketEngine {
     const r1 = rand(-1, 1);
     const entry: CartItem = { key, obj, landed: false };
     this.cartItems.push(entry);
+    if (this.grabHands && !this.inXR) {
+      // The shelf copy stays put until the hand lifts it, then the shelf restocks.
+      root.userData.restock = -1e9;
+      root.scale.setScalar(0.001);
+      this.startApproach(obj.position);
+      this.grabHands.grab({
+        obj,
+        slot,
+        yaw: r1,
+        onLift: () => (root.userData.restock = 0),
+        onLanded: () => (entry.landed = true),
+      });
+    } else {
     root.userData.restock = 0;
     this.tween(
       0.75,
@@ -634,6 +716,7 @@ export class MarketEngine {
         entry.landed = true;
       },
     );
+    }
     this.total += c.price;
     const li = this.list.find((l) => l.key === key && !l.done);
     if (li) {
@@ -650,6 +733,43 @@ export class MarketEngine {
     this.renderList();
     return true;
   }
+  /** Roll the cart toward `p` (world) until it is within arm's reach, stopping at shelves. */
+  private startApproach(p: THREE.Vector3) {
+    const REACH = 1.0;
+    const rx = this.rig.position.x;
+    const rz = this.rig.position.z;
+    const dx = p.x - rx;
+    const dz = p.z - rz;
+    const d = Math.hypot(dx, dz);
+    if (d <= REACH) return;
+    let tx = rx;
+    let tz = rz;
+    const total = d - REACH;
+    for (let i = 1; i <= 40; i++) {
+      const sx = rx + (dx / d) * ((total * i) / 40);
+      const sz = rz + (dz / d) * ((total * i) / 40);
+      if (this.blocked(sx, sz, this.player.yaw)) break;
+      tx = sx;
+      tz = sz;
+    }
+    const moved = Math.hypot(tx - rx, tz - rz);
+    if (moved < 0.05) return;
+    this.approach = { fx: rx, fz: rz, tx, tz, t: 0, dur: clamp(0.45 + moved * 0.3, 0.5, 1.0) };
+  }
+  private updateApproach(dt: number) {
+    const a = this.approach;
+    if (!a) return;
+    a.t += dt;
+    const k = clamp(a.t / a.dur, 0, 1);
+    const e = k * k * k * (k * (k * 6 - 15) + 10);
+    this.rig.position.x = a.fx + (a.tx - a.fx) * e;
+    this.rig.position.z = a.fz + (a.tz - a.fz) * e;
+    this.player.vel = 0;
+    // a gentle walking bob while rolling up
+    this.player.bob += dt * 2.4 * Math.sin(k * Math.PI);
+    if (k >= 1) this.approach = null;
+  }
+
   undoLast() {
     if (this.state !== "playing" || !this.cartItems.length) {
       this.toast("Your cart is empty");
@@ -901,7 +1021,7 @@ export class MarketEngine {
       }
     } else if (a.phase === "after") {
       a.wait -= dt;
-      if (a.wait <= 0) this.autoNext();
+      if (a.wait <= 0 && !this.grabHands?.busy) this.autoNext();
     }
   }
 
@@ -1020,6 +1140,8 @@ export class MarketEngine {
     this.board.visible = this.inXR;
   }
   resetGame(demo: boolean) {
+    this.grabHands?.reset();
+    this.approach = null;
     this.cartItems.forEach((e) => e.obj.parent?.remove(e.obj));
     this.cartItems = [];
     this.total = 0;
@@ -1383,6 +1505,7 @@ export class MarketEngine {
           walking = true;
         }
       }
+      n.host.walking = walking;
       if (walking) {
         n.phase += dt * 6.5;
         const s = Math.sin(n.phase);
@@ -1390,7 +1513,7 @@ export class MarketEngine {
         n.legs[1].rotation.x = -s * 0.5;
         n.arms[0].rotation.x = -s * 0.4;
         n.arms[1].rotation.x = s * 0.12;
-        g.position.y = Math.abs(Math.cos(n.phase)) * 0.025;
+        if (!this.people) g.position.y = Math.abs(Math.cos(n.phase)) * 0.025;
       } else {
         for (const l of n.legs) l.rotation.x *= 0.85;
         n.arms[1].rotation.x *= 0.85;
@@ -1414,6 +1537,9 @@ export class MarketEngine {
 
   loop(rawDt: number, time: number) {
     const dt = Math.min(rawDt, 0.05);
+    this.grabHands?.update(dt);
+    this.people?.update(dt);
+    this.updateApproach(dt * (this.grabHands?.speed ?? 1));
     if (this.inXR) {
       this.pollGamepads();
       // Hide the stand-in box once the real controller model has loaded.
@@ -1474,8 +1600,44 @@ export class MarketEngine {
     const moving = Math.abs(this.player.vel);
     this.player.bob += dt * moving * 3.2;
     if (!this.inXR) {
-      this.camera.position.set(0, EYE + Math.sin(this.player.bob * 2) * 0.012 * Math.min(1, moving), 0.3);
-      this.camera.rotation.set(this.head.pitch, this.head.yaw, 0, "YXZ");
+      const gh = this.grabHands;
+      const lean = gh?.lean ?? 0;
+      const bobY = Math.sin(this.player.bob * 2) * 0.012 * Math.min(1, moving);
+      const cam = this.camera.position.set(0, EYE + bobY, 0.3);
+      // During a grab the shopper steps out beside the cart, leans in and crouches for low
+      // products, so the (real-length) arm reaches; then steps back to the handle.
+      if (gh && lean > 0.001) {
+        if (this.stepFor !== gh.jobId) {
+          this.stepFor = gh.jobId;
+          gh.focus(this.stepWorld);
+        }
+        this.planStep(this.stepPlan);
+        const side = Math.min(1, lean * 1.6);
+        const fwd = smooth01((lean - 0.2) / 0.8);
+        cam.x = this.stepPlan.x * side;
+        cam.z = 0.3 + (this.stepPlan.z - 0.3) * fwd;
+        cam.y -= this.stepPlan.y * lean;
+      }
+      let yaw = this.head.yaw;
+      let pitch = this.head.pitch;
+      // During a grab, look at the product (and zoom in a touch); eases back afterwards.
+      if (lean > 0.001) {
+        const fp = gh!.focus(this.focusV);
+        if (fp) {
+          this.rig.worldToLocal(fp).sub(cam);
+          this.focusAim.yaw = Math.atan2(-fp.x, -fp.z);
+          this.focusAim.pitch = Math.atan2(fp.y, Math.hypot(fp.x, fp.z));
+        }
+        yaw += angDiff(yaw, this.focusAim.yaw) * lean * 0.85;
+        pitch += (this.focusAim.pitch - pitch) * lean * 0.85;
+      }
+      this.camera.rotation.set(pitch, yaw, 0, "YXZ");
+      gh?.setBody(cam, yaw * 0.55);
+      const fov = 70 - 10 * lean;
+      if (Math.abs(this.camera.fov - fov) > 0.01) {
+        this.camera.fov = fov;
+        this.camera.updateProjectionMatrix();
+      }
     }
     this.cart.position.x = Math.sin(this.player.bob * 3.1) * 0.004 * Math.min(1, moving);
     (this.cart.userData.wheels as THREE.Mesh[]).forEach((w) => (w.rotation.x += (this.player.vel * dt) / 0.055));
@@ -1484,8 +1646,9 @@ export class MarketEngine {
     this.runTweens(dt);
     for (const r of this.s.pickables as Pickable[])
       if (r.userData.restock < 1) {
+        if (r.userData.restock < -1) continue; // held until the hand lifts the product
         r.userData.restock = Math.min(1, r.userData.restock + dt * 1.2);
-        r.scale.setScalar(Math.max(0.001, ease(r.userData.restock)));
+        r.scale.setScalar(Math.max(0.001, ease(Math.max(0, r.userData.restock))));
       }
 
     /* hover — mouse on desktop, laser pointers in XR */
@@ -1573,10 +1736,35 @@ export class MarketEngine {
       auto: self.auto,
       ci: () => self.cartItems.length,
       rig: self.rig,
+      /** Test hook: pick the reachable product closest to the centre of view. */
+      grabAhead: () => {
+        const cam = new THREE.Vector3();
+        const fwd = new THREE.Vector3();
+        self.camera.getWorldPosition(cam);
+        self.camera.getWorldDirection(fwd);
+        let best: Pickable | null = null;
+        let bestDot = 0.5;
+        const p = new THREE.Vector3();
+        for (const r of self.s.pickables as Pickable[]) {
+          if (r.userData.restock < 1) continue;
+          r.getWorldPosition(p);
+          const d = Math.hypot(p.x - self.rig.position.x, p.z - self.rig.position.z);
+          if (d > 4.2) continue;
+          const dot = p.sub(cam).normalize().dot(fwd);
+          if (dot > bestDot) (bestDot = dot), (best = r);
+        }
+        return best ? (self.tryPick(best), CATALOG[best.userData.key].name) : null;
+      },
+      handBusy: () => !!self.grabHands?.busy,
+      handSpeed: (f: number) => self.grabHands && (self.grabHands.speed = f),
+      /** Test hook: point the head (desktop). */
+      look: (pitch: number, yaw: number) => ((self.head.pitch = pitch), (self.head.yaw = yaw)),
     };
   }
 
   dispose() {
+    this.grabHands?.dispose();
+    this.people?.dispose();
     this.cleanup.forEach((f) => f());
     if (this.toastTimer) clearTimeout(this.toastTimer);
     void this.gl.xr.getSession()?.end();
