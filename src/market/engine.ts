@@ -356,8 +356,9 @@ export class MarketEngine {
     this.uiButton("🤖", "Autopilot on / off", "#c79bff", "#6d28d9", 0.055, 1.2, 0.52, () => this.toggleAuto());
     this.uiButton("✔️", "Go to checkout", "#62aaff", "#1248c0", 0.165, 1.2, 0.52, () => this.goCheckout());
     if (this.vrPlus) {
-      this.uiButton("📏", "Recalibrate height: sit or stand, then press", "#ffe08a", "#c98a00", -0.06, 1.31, 0.49, () => this.calibrateHeight(true), 0.036);
-      this.uiButton("🚪", "Exit VR", "#ff9b9b", "#c81e1e", 0.06, 1.31, 0.49, () => void this.gl.xr.getSession()?.end(), 0.036);
+      // on the right, just above the timer panel and angled like it
+      this.uiButton("📏", "Recalibrate height: sit or stand, then press", "#ffe08a", "#c98a00", 0.42, 1.405, 0.39, () => this.calibrateHeight(true), 0.036, -0.55, -0.35);
+      this.uiButton("🚪", "Exit VR", "#ff9b9b", "#c81e1e", 0.52, 1.405, 0.45, () => void this.gl.xr.getSession()?.end(), 0.036, -0.55, -0.35);
       // green rings where your hands hold the handle
       for (let i = 0; i < 2; i++) {
         const ring = new THREE.Mesh(new THREE.TorusGeometry(0.038, 0.007, 8, 24), new THREE.MeshBasicMaterial({ color: 0x22dd55, toneMapped: false }));
@@ -1411,6 +1412,23 @@ export class MarketEngine {
 
   // =========================================================================
   // WebXR (VR + AR) — controllers with green laser pointers, like laser-controls
+  /** Skin-coloured material for tracked hands (the generic hand model loads pale grey). */
+  private handSkin: THREE.MeshStandardMaterial | null = null;
+  /** Once each tracked-hand mesh has loaded, give it the skin material. */
+  private skinTrackedHands() {
+    for (const h of this.hands) {
+      if (!h.source?.hand) continue;
+      h.hs.traverse((o) => {
+        const m = o as THREE.SkinnedMesh;
+        if (!m.isSkinnedMesh || m.userData.skinned) return;
+        this.handSkin ??= new THREE.MeshStandardMaterial({ color: 0xd9a07f, roughness: 0.6 });
+        m.material = this.handSkin;
+        m.castShadow = false;
+        m.userData.skinned = true;
+      });
+    }
+  }
+
   // =========================================================================
   // Frame rate in the headset
   // =========================================================================
@@ -2062,6 +2080,7 @@ export class MarketEngine {
     this.updateApproach(dt * (this.grabHands?.speed ?? 1));
     if (this.vrPlus) this.updateVrPlus(dt);
     if (this.inXR) this.xrPerfFrame(rawDt);
+    if (this.inXR) this.skinTrackedHands();
     if (this.inXR) {
       this.pollGamepads();
       // Hide the stand-in box once the real controller model has loaded.
