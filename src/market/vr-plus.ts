@@ -1,11 +1,9 @@
 /**
- * VR extras for the React Three Fiber route:
+ * VR extras:
  *   - hand-joint helpers (WebXR hand tracking through three.js XRHandSpace)
  *   - CartGesture: push / slow-push / brake / steer the cart by holding its handle
  *   - DropPhysics: products let go of outside the cart fall, bounce and roll
  *   - DialoguePanel: subtitle + reply choices when you bump into another shopper
- *
- * Kept separate from the engine so the plain Three.js route stays the original port.
  */
 import * as THREE from "three";
 

@@ -3,7 +3,7 @@
  *
  * Faithful TypeScript port of the procedural store in `vr-market-webxr 2.html`
  * (originally A-Frame + three.js). Geometry, colours, materials, lighting and layout
- * are kept 1:1 so the React Three Fiber version renders identically.
+ * are kept 1:1 with the original lesson.
  */
 import * as THREE from "three";
 

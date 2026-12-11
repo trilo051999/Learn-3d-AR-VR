@@ -4,8 +4,8 @@
  * Port of the game logic in `vr-market-webxr 2.html`: player rig + cart, shopping
  * list and money limit, timer, autopilot with path-finding, checkout scanning,
  * results, NPC shoppers, teleports, mouse/keyboard/touch input and WebXR (VR + AR)
- * controllers. Rendering is driven by React Three Fiber (see Market.tsx), which
- * calls `loop()` every frame — including inside an XR session.
+ * controllers. The renderer (src/routes/ThreeMarket.tsx) calls `loop()` every
+ * frame from renderer.setAnimationLoop — including inside an XR session.
  */
 import * as THREE from "three";
 import { XRControllerModelFactory } from "three/examples/jsm/webxr/XRControllerModelFactory.js";
@@ -241,7 +241,7 @@ export class MarketEngine {
   private people: RealPeople | null = null;
 
   /*
-   * VR+ (opt-in, R3F route): seated-height calibration, finger presses, pushing the
+   * VR+ (opt-in): seated-height calibration, finger presses, pushing the
    * cart with your hands, grabbing products by hand with physics, bump dialogue.
    */
   private vrPlus = false;
@@ -879,7 +879,9 @@ export class MarketEngine {
     if (!this.blocked(this.rig.position.x, this.rig.position.z, y) || this.blocked(this.rig.position.x, this.rig.position.z, this.player.yaw)) this.player.yaw = y;
   }
   private manualMove(dt: number) {
-    const k = (n: string) => this.keys[n];
+    // In a headset the keyboard doesn't move you (the headset emulator maps these keys
+    // to the controller thumbsticks instead, which would otherwise count twice).
+    const k = (n: string) => !this.inXR && this.keys[n];
     const dp = this.dpad;
     let f = (k("w") || k("arrowup") || dp.up ? 1 : 0) - (k("s") || k("arrowdown") || dp.down ? 1 : 0);
     let t = (k("a") || k("arrowleft") || dp.left ? 1 : 0) - (k("d") || k("arrowright") || dp.right ? 1 : 0);
@@ -1525,7 +1527,7 @@ export class MarketEngine {
     }
   }
   // =========================================================================
-  // VR+ (R3F route): seated height, finger presses, hand-pushed cart,
+  // VR+: seated height, finger presses, hand-pushed cart,
   // grabbing by hand with physics, bump dialogue
   // =========================================================================
   private vA = new THREE.Vector3();

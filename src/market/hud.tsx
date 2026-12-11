@@ -1,15 +1,13 @@
 /**
- * VR Market HUD, shared by both renderers.
+ * VR Market HUD (React, DOM only - no 3D).
  *
- * The 3D side (store, cart, game rules, WebXR input) lives in MarketEngine. The two
- * routes differ only in who owns the WebGLRenderer and the frame loop:
- *   /three: a plain THREE.WebGLRenderer + renderer.setAnimationLoop
- *   /r3f:   a React Three Fiber <Canvas> + useFrame
- * Everything on screen around the canvas (list, cart buttons, start screen, receipt)
- * is this file, driven through the MarketUI interface.
+ * The 3D side (store, cart, game rules, WebXR input) lives in MarketEngine and is
+ * rendered with plain Three.js (src/routes/ThreeMarket.tsx). Everything on screen
+ * around the canvas (list, cart buttons, start screen, receipt) is this file,
+ * driven through the MarketUI interface.
  */
 import { useEffect, useState, type ReactNode } from "react";
-import { Link } from "react-router";
+import { emulatorRequested } from "../emulator";
 import { create } from "zustand";
 import { CATALOG, type ProductKey } from "./builders";
 import { SECTIONS, type MarketEngine, type ListEntry, type MarketUI, type ResultsData, type ToastKind } from "./engine";
@@ -68,9 +66,8 @@ export function attachEngine(e: MarketEngine) {
 }
 
 /**
- * Called by a renderer route on unmount. Only clears the HUD if `e` is still the
- * current engine: R3F tears its canvas down asynchronously, so its cleanup can run
- * after the next route has already attached a new engine.
+ * Called on unmount. Only clears the HUD if `e` is still the current engine (in
+ * React StrictMode the next mount can attach a new engine first).
  */
 export function detachEngine(e: MarketEngine) {
   if (engine !== e) return;
@@ -214,7 +211,7 @@ function StartScreen() {
         <h1>
           VR <span>MARKET</span>
         </h1>
-        <div className="sub">WebXR supermarket · desktop · VR · AR</div>
+        <div className="sub">WebXR supermarket · desktop · VR</div>
         <p>
           Push your cart through the store, grab everything on your <b>shopping list</b>, stay under the <b>money limit</b> and reach the{" "}
           <b>checkout</b> before the timer runs out.
@@ -234,8 +231,8 @@ function StartScreen() {
           <span>Autopilot shops the list for you</span>
           <b>🥽 VR</b>
           <span>Left stick push/turn · right stick snap-turn · trigger grab / press cart buttons · A/X autopilot · B/Y checkout · grip undo</span>
-          <b>📱 AR</b>
-          <span>The store is placed life-size in your room (walls and floor hidden)</span>
+          <b>✋ Hands</b>
+          <span>Grip the handle and push to walk · pinch a product to take it, let go over the cart · tap buttons with a finger · 📏 seated mode · 🚪 exit VR</span>
         </div>
         <div className="btns">
           <button className="btn" id="btnStart" onClick={() => engine?.begin(false)}>
@@ -305,7 +302,7 @@ function Results() {
   );
 }
 
-/** VR (and optionally AR) entry buttons; the R3F route offers VR only. */
+/** VR (and optionally AR) entry buttons; the app offers VR only. */
 function XRButtons({ ar }: { ar: boolean }) {
   const ready = useHud((s) => s.ready);
   const [modes, setModes] = useState<{ vr: boolean; ar: boolean }>({ vr: false, ar: false });
@@ -329,25 +326,8 @@ function XRButtons({ ar }: { ar: boolean }) {
 // ---------------------------------------------------------------------------
 // Page
 // ---------------------------------------------------------------------------
-export type RendererMode = "three" | "r3f";
-
-/** Pill in the top bar that switches between the two renderer routes. */
-function RendererSwitch({ mode }: { mode: RendererMode }) {
-  return (
-    <nav className="pill rswitch" id="rswitch" aria-label="Renderer">
-      <Link to="/three" className={mode === "three" ? "on" : ""} aria-current={mode === "three" ? "page" : undefined}>
-        Three.js
-      </Link>
-      <Link to="/r3f" className={mode === "r3f" ? "on" : ""} aria-current={mode === "r3f" ? "page" : undefined}>
-        <span className="long">React Three Fiber</span>
-        <span className="short">R3F</span>
-      </Link>
-    </nav>
-  );
-}
-
-/** HUD around a renderer. `children` is the renderer's canvas host. */
-export function MarketShell({ mode, children }: { mode: RendererMode; children: ReactNode }) {
+/** HUD around the 3D view. `children` is the renderer's canvas host. */
+export function MarketShell({ children }: { children: ReactNode }) {
   // Each route starts from a fresh HUD (no leftover list, receipt or toast).
   useState(() => useHud.setState({ ...INITIAL }));
   const { ready, toast, autoBadge, fade, xr, tip } = useHud();
@@ -355,7 +335,6 @@ export function MarketShell({ mode, children }: { mode: RendererMode; children: 
   return (
     <div ref={(el) => void (dom.root = el)} className={`vrm${xr ? " xr" : ""}`}>
       {!ready && <div id="loading">🛒 Stocking the shelves…</div>}
-      <RendererSwitch mode={mode} />
 
       <div id="topbar" className="hud">
         <div className="pill" id="brand">
@@ -397,14 +376,19 @@ export function MarketShell({ mode, children }: { mode: RendererMode; children: 
         W/S or ↑/↓ push the cart · A/D turn · drag to look around · click a product to put it in your cart
       </div>
       <div id="xrHint" className="hud">
-        {mode === "three" ? "🥽 VR / AR buttons ↘" : "🥽 VR button ↘"}
+        🥽 VR button ↘
+        {emulatorRequested() ? (
+          <a href="?" title="Turn the headset emulator off">· 🧪 emulator on</a>
+        ) : (
+          <a href="?emulator" title="Try VR in this browser with Meta's Quest emulator (IWER)">· 🧪 test in emulator</a>
+        )}
       </div>
       <Dpad />
       <div id="fade" style={{ opacity: fade ? 1 : 0 }} />
 
       <StartScreen />
       <Results />
-      <XRButtons ar={mode === "three"} />
+      <XRButtons ar={false} />
 
       <div className="stage">{children}</div>
     </div>

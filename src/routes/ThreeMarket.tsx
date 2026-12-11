@@ -4,11 +4,16 @@
  * This component only owns a <div>. Inside it, everything is imperative Three.js:
  * WebGLRenderer, Scene, PerspectiveCamera, resize handling and
  * renderer.setAnimationLoop (which also drives the WebXR frame loop on Quest / Pico).
+ *
+ * Engine features on: arms and hand grab, Mixamo shoppers, the VR extras (seated
+ * mode, finger presses, hand-pushed cart, physics, bump dialogue); realistic
+ * rendering in src/market/postfx.ts.
  */
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { MarketEngine } from "../market/engine";
 import { MarketShell, attachEngine, detachEngine, makeUi } from "../market/hud";
+import { PostFX, addEnvironment } from "../market/postfx";
 
 function ThreeStage() {
   const host = useRef<HTMLDivElement>(null);
@@ -27,8 +32,18 @@ function ThreeStage() {
     const camera = new THREE.PerspectiveCamera(70, el.clientWidth / Math.max(1, el.clientHeight), 0.05, 200);
     camera.position.set(0, 1.6, 0.3);
 
-    const engine = new MarketEngine({ scene, camera, gl: renderer, ui: makeUi() });
+    const engine = new MarketEngine({
+      scene,
+      camera,
+      gl: renderer,
+      ui: makeUi(),
+      handGrab: true,
+      vrPlus: true,
+      realPeople: `${import.meta.env.BASE_URL}models/people/`,
+    });
     attachEngine(engine);
+    const removeEnvironment = addEnvironment(renderer, scene);
+    const fx = new PostFX(renderer, scene, camera, el.clientWidth, Math.max(1, el.clientHeight));
 
     const resize = () => {
       if (renderer.xr.isPresenting) return; // the XR session controls size while in the headset
@@ -37,6 +52,7 @@ function ThreeStage() {
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      fx.setSize(w, h);
     };
     const ro = new ResizeObserver(resize);
     ro.observe(el);
@@ -45,8 +61,11 @@ function ThreeStage() {
     timer.connect(document);
     renderer.setAnimationLoop((t) => {
       timer.update(t);
-      engine.loop(Math.min(timer.getDelta(), 0.1), timer.getElapsed());
-      renderer.render(scene, camera);
+      const dt = Math.min(timer.getDelta(), 0.1);
+      engine.loop(dt, timer.getElapsed());
+      // Effects on screens; straight to the eyes in a headset.
+      if (renderer.xr.isPresenting) renderer.render(scene, camera);
+      else fx.render(dt);
     });
 
     return () => {
@@ -55,6 +74,8 @@ function ThreeStage() {
       timer.dispose();
       detachEngine(engine);
       engine.dispose();
+      fx.dispose();
+      removeEnvironment();
       renderer.dispose();
       renderer.forceContextLoss();
       renderer.domElement.remove();
@@ -66,7 +87,7 @@ function ThreeStage() {
 
 export default function ThreeMarket() {
   return (
-    <MarketShell mode="three">
+    <MarketShell>
       <ThreeStage />
     </MarketShell>
   );

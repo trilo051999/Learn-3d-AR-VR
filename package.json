@@ -14,8 +14,9 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
-    "@react-three/fiber": "9.8.2",
-    "@react-three/postprocessing": "3.2.2",
+    "@iwer/devui": "2.9.2",
+    "iwer": "2.9.2",
+    "n8ao": "2.1.1",
     "postprocessing": "6.39.6",
     "react": "19.3.1",
     "react-dom": "19.3.1",
