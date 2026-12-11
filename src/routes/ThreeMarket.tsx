@@ -14,6 +14,7 @@ import * as THREE from "three";
 import { MarketEngine } from "../market/engine";
 import { MarketShell, attachEngine, detachEngine, makeUi } from "../market/hud";
 import { PostFX, addEnvironment } from "../market/postfx";
+import { FrameGovernor } from "../market/quality";
 
 function ThreeStage() {
   const host = useRef<HTMLDivElement>(null);
@@ -45,6 +46,23 @@ function ThreeStage() {
     const removeEnvironment = addEnvironment(renderer, scene);
     const fx = new PostFX(renderer, scene, camera, el.clientWidth, Math.max(1, el.clientHeight));
 
+    // Hold 60 fps on screens: step quality down if frames run long (quality.ts).
+    let usePost = true;
+    const dprCap = [2, 1.5, 1.25, 1];
+    const governor = new FrameGovernor((level) => {
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, dprCap[level]));
+      fx.setLevel(level);
+      usePost = level < 3;
+      resize();
+    });
+    // ?fps shows a small frame-rate readout (handy on a headset or a slow laptop).
+    const fpsBox = new URLSearchParams(location.search).has("fps") ? document.createElement("div") : null;
+    if (fpsBox) {
+      Object.assign(fpsBox.style, { position: "fixed", left: "8px", bottom: "8px", zIndex: "40", font: "700 12px ui-monospace, monospace", color: "#fff", background: "rgba(0,0,0,.6)", padding: "3px 7px", borderRadius: "6px", pointerEvents: "none" });
+      document.body.appendChild(fpsBox);
+    }
+    let fpsT = 0;
+
     const resize = () => {
       if (renderer.xr.isPresenting) return; // the XR session controls size while in the headset
       const w = el.clientWidth;
@@ -65,7 +83,16 @@ function ThreeStage() {
       engine.loop(dt, timer.getElapsed());
       // Effects on screens; straight to the eyes in a headset.
       if (renderer.xr.isPresenting) renderer.render(scene, camera);
-      else fx.render(dt);
+      else {
+        governor.update(timer.getDelta());
+        if (usePost) fx.render(dt);
+        else renderer.render(scene, camera);
+      }
+      if (fpsBox && (fpsT += dt) > 0.5) {
+        fpsT = 0;
+        const s = (window as unknown as { __market?: { stats?: () => { xr: { fps: number } | null } } }).__market?.stats?.();
+        fpsBox.textContent = renderer.xr.isPresenting ? `VR ${s?.xr?.fps ?? "–"} fps` : `${governor.fps} fps · quality ${governor.level}`;
+      }
     });
 
     return () => {
@@ -75,6 +102,7 @@ function ThreeStage() {
       detachEngine(engine);
       engine.dispose();
       fx.dispose();
+      fpsBox?.remove();
       removeEnvironment();
       renderer.dispose();
       renderer.forceContextLoss();

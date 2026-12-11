@@ -63,12 +63,15 @@ export interface DriveCommand {
 const HANDLE = { y: 1.03, z: 0.58, halfW: 0.34 };
 const WALK = 1.35; // m/s with both hands
 const SLOW = 0.55; // m/s with one hand
+const BACK = 0.7; // m/s pulling backward with both hands (half with one)
 
 /**
  * Treat the handle like a joystick you hold: grab it (close the hand near the bar),
  * then the hand's offset from where you grabbed drives the cart.
  *   push forward          -> walk (both hands) or walk slowly (one hand)
- *   pull back gently      -> slow down gradually; pull back sharply -> stop at once
+ *   pull back             -> stop: gently = slow down gradually, sharply = stop at once
+ *   pull back again       -> (after letting your hands come back to where you grabbed)
+ *                            the cart rolls backward; push forward to go forward again
  *   move hands left/right -> steer; pushing one hand further forward also turns
  * Prototype values: tune WALK, SLOW, the dead zones and the turn gains on a headset.
  */
@@ -79,6 +82,11 @@ export class CartGesture {
   };
   /** Set when a hand grabs or lets go of the handle (for a sound / toast). */
   changed = false;
+  /** Pull-backs since the last push forward: 1st stops the cart, 2nd+ reverses it. */
+  private pulls = 0;
+  private pulling = false;
+  /** "stop" / "reverse" for the moment a pull-back is recognised (for a sound / toast), else "". */
+  event: "" | "stop" | "reverse" = "";
 
   isHolding(side: "l" | "r") {
     return this.st[side].held;
@@ -86,6 +94,7 @@ export class CartGesture {
 
   update(dt: number, input: { l: HandSample; r: HandSample }): DriveCommand {
     this.changed = false;
+    this.event = "";
     for (const side of ["l", "r"] as const) {
       const s = this.st[side];
       const { palm, curl } = input[side];
@@ -115,7 +124,11 @@ export class CartGesture {
     }
     const held = (["l", "r"] as const).filter((k) => this.st[k].held);
     const anchors = { l: this.st.l.held ? this.st.l.anchor : null, r: this.st.r.held ? this.st.r.anchor : null };
-    if (!held.length) return { holding: 0, speed: 0, rate: 0, turn: 0, anchors };
+    if (!held.length) {
+      this.pulls = 0;
+      this.pulling = false;
+      return { holding: 0, speed: 0, rate: 0, turn: 0, anchors };
+    }
 
     const n = held.length;
     const push = held.reduce((a, k) => a + this.st[k].push, 0) / n;
@@ -126,9 +139,27 @@ export class CartGesture {
     if (push > 0.03) {
       speed = (n === 2 ? WALK : SLOW) * THREE.MathUtils.clamp((push - 0.03) / 0.08, 0, 1);
       rate = 2.5;
+      this.pulls = 0;
+      this.pulling = false;
     } else if (push < -0.025) {
-      speed = 0;
-      rate = pullVel > 0.8 ? Infinity : 1.5 + THREE.MathUtils.clamp(-push / 0.08, 0, 1) * 3;
+      // a new pull-back (hands came back toward the grab point in between) counts once
+      if (!this.pulling) {
+        this.pulling = true;
+        this.pulls++;
+        this.event = this.pulls === 1 ? "stop" : "reverse";
+      }
+      if (this.pulls >= 2) {
+        // second pull: roll backward, faster the further you pull
+        speed = -(n === 2 ? BACK : BACK / 2) * THREE.MathUtils.clamp((-push - 0.025) / 0.08, 0, 1);
+        rate = 2.5;
+      } else {
+        speed = 0;
+        rate = pullVel > 0.8 ? Infinity : 1.5 + THREE.MathUtils.clamp(-push / 0.08, 0, 1) * 3;
+      }
+    } else if (push > -0.012) {
+      // back near the grab point: ready to recognise the next pull-back
+      this.pulling = false;
+      if (this.pulls >= 2) rate = 2; // stopped reversing: come to a halt
     }
     let turn = -THREE.MathUtils.clamp(lat / 0.1, -1, 1) * 0.9;
     if (n === 2) turn += THREE.MathUtils.clamp((this.st.r.push - this.st.l.push) * 8, -1, 1) * 0.7;
@@ -137,6 +168,8 @@ export class CartGesture {
 
   reset() {
     this.st.l.held = this.st.r.held = false;
+    this.pulls = 0;
+    this.pulling = false;
   }
 }
 

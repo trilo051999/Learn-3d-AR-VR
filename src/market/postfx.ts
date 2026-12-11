@@ -72,6 +72,12 @@ export class PostFX {
     this.composer.render(dt);
   }
 
+  /** Quality steps used by the frame-rate governor (see quality.ts). */
+  setLevel(level: number) {
+    if (level >= 1) this.ao.setQualityMode("Performance");
+    this.ao.enabled = level < 2;
+  }
+
   dispose() {
     this.composer.dispose();
   }

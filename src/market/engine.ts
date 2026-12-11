@@ -10,6 +10,7 @@
 import * as THREE from "three";
 import { XRControllerModelFactory } from "three/examples/jsm/webxr/XRControllerModelFactory.js";
 import { CartHands } from "./hands";
+import { ProductInstancer, mergeStatic } from "./optimize";
 import { RealPeople, type PersonHost } from "./people";
 import { CartGesture, DialoguePanel, DropPhysics, handCurl, jointWorld, say, type ChoiceMesh, type DriveCommand } from "./vr-plus";
 import { XRHandModelFactory } from "three/examples/jsm/webxr/XRHandModelFactory.js";
@@ -306,6 +307,13 @@ export class MarketEngine {
 
     this.s = buildStore(this.scene, { coarse: this.coarse });
     const s = this.s;
+    // Performance (steady frame rate = no motion sickness): draw the static store as one
+    // mesh per material instead of ~770 meshes, and don't render products on shelves into
+    // the shadow map (their shadows are hidden inside the shelves anyway).
+    this.mergedAway = mergeStatic(this.scene, { skip: (o) => o.userData?.restock !== undefined });
+    for (const m of s.pickMeshes) m.castShadow = false;
+    this.instancer = new ProductInstancer(this.scene, s.pickables);
+    this.sun = this.scene.children.find((o) => (o as THREE.DirectionalLight).isDirectionalLight) as THREE.DirectionalLight | undefined;
 
     // Player rig: camera + cart (camera rotation = head pitch/yaw, like A-Frame look-controls)
     this.scene.add(this.rig);
@@ -319,6 +327,12 @@ export class MarketEngine {
     this.rig.add(this.view);
     this.view.add(this.camera);
     this.cart = s.makeCart(true);
+    {
+      // The player's cart moves as a whole: merge its frame, keep wheels and hands separate.
+      const wheels = new Set<THREE.Object3D>(this.cart.userData.wheels as THREE.Object3D[]);
+      const handsGroup = this.cart.userData.hands as THREE.Object3D;
+      this.mergedAway += mergeStatic(this.cart, { skip: (o) => o === handsGroup || wheels.has(o) });
+    }
     this.cart.position.set(0, 0, -0.78);
     this.rig.add(this.cart);
     if (opts.handGrab) this.grabHands = new CartHands(this.cart, this.cart.userData.hands as THREE.Group, `${import.meta.env.BASE_URL}xr-profiles/generic-hand/`, (p) => this.planGrabStep(p));
@@ -1398,6 +1412,69 @@ export class MarketEngine {
   // =========================================================================
   // WebXR (VR + AR) — controllers with green laser pointers, like laser-controls
   // =========================================================================
+  // Frame rate in the headset
+  // =========================================================================
+  /** Static meshes merged away at load (for the stats hook). */
+  private mergedAway = 0;
+  /** Shelf products drawn instanced (see optimize.ts). */
+  private instancer: ProductInstancer | null = null;
+  private sun: THREE.DirectionalLight | undefined;
+  private xrPerf = { rate: 72, avg: 1 / 72, slow: 0, level: 0, frame: 0 };
+
+  /**
+   * Entering VR: ask for a 72 Hz display (the lowest comfortable rate Quest / Pico
+   * offer; 60 Hz isn't available and would flicker), a smaller shadow map, and shadows
+   * re-rendered every other frame. Everything else is drawn as on desktop minus the
+   * post-processing (already off in VR).
+   */
+  private xrPerfStart() {
+    const session = this.gl.xr.getSession() as (XRSession & { supportedFrameRates?: Float32Array; updateTargetFrameRate?: (r: number) => Promise<void> }) | null;
+    const rates = session?.supportedFrameRates ? [...session.supportedFrameRates] : [];
+    const target = rates.filter((r) => r >= 72).sort((a, b) => a - b)[0] ?? (rates.length ? Math.max(...rates) : 72);
+    if (session?.updateTargetFrameRate && rates.length) session.updateTargetFrameRate(target).catch(() => {});
+    this.xrPerf = { rate: target, avg: 1 / target, slow: 0, level: 0, frame: 0 };
+    const sun = this.sun;
+    if (sun) {
+      sun.shadow.mapSize.set(1024, 1024);
+      sun.shadow.map?.dispose();
+      sun.shadow.map = null;
+      sun.shadow.autoUpdate = false;
+      sun.shadow.needsUpdate = true;
+    }
+  }
+
+  private xrPerfEnd() {
+    const sun = this.sun;
+    if (!sun) return;
+    const size = this.coarse ? 1024 : 2048;
+    sun.shadow.mapSize.set(size, size);
+    sun.shadow.map?.dispose();
+    sun.shadow.map = null;
+    sun.shadow.autoUpdate = true;
+    sun.castShadow = true;
+  }
+
+  /**
+   * Each VR frame: refresh shadows on alternate frames (every 3rd at level 1); if frames
+   * still run long for over a second, turn the sun's shadows off (level 2) rather than
+   * ever drop below the display's refresh rate.
+   */
+  private xrPerfFrame(rawDt: number) {
+    const p = this.xrPerf;
+    p.frame++;
+    if (rawDt > 0 && rawDt < 0.5) p.avg += (rawDt - p.avg) * 0.05;
+    const budget = 1 / p.rate;
+    p.slow = p.avg > budget * 1.12 ? p.slow + rawDt : 0;
+    if (p.slow > 1.2 && p.level < 2) {
+      p.level++;
+      p.slow = 0;
+      if (p.level === 2 && this.sun) this.sun.castShadow = false;
+    }
+    const every = p.level === 0 ? 2 : 3;
+    if (this.sun && this.sun.castShadow && p.frame % every === 0) this.sun.shadow.needsUpdate = true;
+  }
+
+  // =========================================================================
   private setupXR() {
     const xr = this.gl.xr;
     // Lower detail at the edge of the lenses: cheaper rendering on Quest / Pico.
@@ -1463,6 +1540,7 @@ export class MarketEngine {
 
   private onEnterXR() {
     this.inXR = true;
+    this.xrPerfStart();
     this.xrClock = 0;
     this.xrStartMs = performance.now();
     this.heightChecked = false;
@@ -1482,6 +1560,7 @@ export class MarketEngine {
   }
   private onExitXR() {
     this.inXR = this.inAR = false;
+    this.xrPerfEnd();
     this.view.position.y = 0;
     this.gesture.reset();
     this.drive = null;
@@ -1651,11 +1730,13 @@ export class MarketEngine {
       this.gripMarks[i].visible = !!a;
       if (a) this.gripMarks[i].position.set(clamp(a.x, -0.3, 0.3), 1.03, 0.58);
     });
+    if (this.gesture.event === "stop") this.toast("✋ Stopped — pull back again to roll the cart backward", "good");
+    else if (this.gesture.event === "reverse") this.toast("↩ Rolling backward — push forward to go forward", "good");
     if (this.gesture.changed) {
       this.sfx("click");
       if (d.holding && !this.gestureHintShown) {
         this.gestureHintShown = true;
-        this.toast("🛒 Holding the handle — push forward to walk (both hands = faster), pull back to stop, move your hands sideways to steer", "good");
+        this.toast("🛒 Holding the handle — push forward to walk (both hands = faster), pull back to stop (pull back again to reverse), move your hands sideways to steer", "good");
       }
     }
   }
@@ -1966,6 +2047,7 @@ export class MarketEngine {
     });
   }
   private setHL(root: THREE.Object3D, on: boolean) {
+    this.instancer?.highlight(root, on);
     root.traverse((o) => {
       if (o instanceof THREE.Mesh) {
         (Array.isArray(o.material) ? o.material : [o.material]).forEach((m: THREE.MeshStandardMaterial) => m.emissive && m.emissive.setHex(on ? 0x2f6a1c : 0));
@@ -1979,6 +2061,7 @@ export class MarketEngine {
     this.people?.update(dt);
     this.updateApproach(dt * (this.grabHands?.speed ?? 1));
     if (this.vrPlus) this.updateVrPlus(dt);
+    if (this.inXR) this.xrPerfFrame(rawDt);
     if (this.inXR) {
       this.pollGamepads();
       // Hide the stand-in box once the real controller model has loaded.
@@ -2084,6 +2167,8 @@ export class MarketEngine {
         r.userData.restock = Math.min(1, r.userData.restock + dt * 1.2);
         r.scale.setScalar(Math.max(0.001, ease(Math.max(0, r.userData.restock))));
       }
+    // instanced shelf products follow restocking / picked products (optimize.ts)
+    this.instancer?.sync();
 
     /* hover — mouse on desktop, laser pointers in XR */
     this.hoverCheckT -= dt;
@@ -2191,6 +2276,20 @@ export class MarketEngine {
       },
       handBusy: () => !!self.grabHands?.busy,
       handSpeed: (f: number) => self.grabHands && (self.grabHands.speed = f),
+      /** Test hook: draw calls / triangles of the last frame and scene size. */
+      stats: () => {
+        let meshes = 0;
+        let casters = 0;
+        self.scene.traverse((o) => {
+          const m = o as THREE.Mesh;
+          if (m.isMesh && m.visible) {
+            meshes++;
+            if (m.castShadow) casters++;
+          }
+        });
+        const r = self.gl.info.render;
+        return { calls: r.calls, triangles: r.triangles, meshes, casters, mergedAway: self.mergedAway, xr: self.inXR ? { ...self.xrPerf, fps: Math.round(1 / self.xrPerf.avg) } : null, programs: self.gl.info.programs?.length ?? 0, textures: self.gl.info.memory.textures, geometries: self.gl.info.memory.geometries };
+      },
       /** Test hook: start (true) / stop and return (false) a per-frame trace of the grab. */
       handTrace: (on: boolean) => {
         const h = self.grabHands;
@@ -2244,6 +2343,7 @@ export class MarketEngine {
 
   dispose() {
     this.grabHands?.dispose();
+    this.instancer?.dispose();
     this.dialogue.dispose();
     this.scene.remove(this.dialogue.group);
     this.people?.dispose();
