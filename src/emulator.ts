@@ -26,7 +26,9 @@ export async function installEmulatorIfRequested() {
     const device = new iwer.XRDevice(configs[which] ?? iwer.metaQuest3);
     device.installRuntime({ forceInstall: true });
     const { DevUI } = await import("@iwer/devui");
-    new DevUI(device);
+    // Register the panel with the emulated headset: IWER attaches it (header bar,
+    // controller/hand panels, Play mode) and drives its input layer during each VR session.
+    device.installDevUI(DevUI);
     (window as unknown as { __xrDevice?: unknown }).__xrDevice = device; // handy in the console
     console.info(`[VR Market] Meta headset emulator on (${configs[which] ? which : "quest3"}). Remove ?emulator from the URL to turn it off.`);
   } catch (e) {
