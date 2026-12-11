@@ -111,12 +111,6 @@ interface XRHand {
   pokeCD: number;
 }
 
-/** Quintic smootherstep on [0, 1]. */
-const smooth01 = (t: number) => {
-  t = t < 0 ? 0 : t > 1 ? 1 : t;
-  return t * t * t * (t * (t * 6 - 15) + 10);
-};
-
 export class MarketEngine {
   private s: StoreHandles;
   private scene: THREE.Scene;
@@ -199,29 +193,54 @@ export class MarketEngine {
   private grabHands: CartHands | null = null;
   /** Cart glides up to a product that is out of arm's reach while the hand goes for it. */
   private focusV = new THREE.Vector3();
-  /** Body step for the current grab: product world position and planned eye offset (x, crouch, z). */
-  private stepFor = -1;
-  private stepWorld = new THREE.Vector3();
+  /**
+   * Body step for the current grab, planned once when it starts (rig space): eyes go
+   * from (0, -, 0.3) via `stepMid` to `stepPlan` (x, crouch, z) along a fixed curve.
+   */
   private stepPlan = new THREE.Vector3();
+  private stepMid = new THREE.Vector2();
+
+  /**
+   * Plan the step for a grab of a product at `productWorld`, relative to where the
+   * rig will be once the cart has rolled up (so nothing is re-planned mid-move).
+   * Returns the step's duration (s): longer steps take longer, like walking.
+   */
+  private planGrabStep(productWorld: THREE.Vector3) {
+    const a = this.approach;
+    const rigNow = this.rig.position.clone();
+    if (a) this.rig.position.set(a.tx, this.rig.position.y, a.tz);
+    this.rig.updateMatrixWorld(true);
+    const P = this.rig.worldToLocal(productWorld.clone());
+    this.rig.position.copy(rigNow);
+    this.rig.updateMatrixWorld(true);
+    const side = this.planStep(P, this.stepPlan);
+    // side step first (out from behind the cart), then forward; otherwise straight
+    if (side) this.stepMid.set(this.stepPlan.x, 0.3);
+    else this.stepMid.set(this.stepPlan.x / 2, (0.3 + this.stepPlan.z) / 2);
+    const d = Math.hypot(this.stepPlan.x, this.stepPlan.z - 0.3);
+    return d < 0.05 ? 0 : clamp(0.25 + d * 0.25, 0.3, 0.75);
+  }
+
   /**
    * Where the eyes go (rig space) so the right shoulder is within arm's reach of the
-   * product: straight toward it, or out beside the cart if that would walk into the
-   * cart. y = how much to crouch for low products.
+   * product P (rig space): straight toward it, or out beside the cart if that would
+   * walk into the cart (returns true then). out.y = how much to crouch.
    */
-  private planStep(out: THREE.Vector3) {
-    const P = this.rig.worldToLocal(this.v3a.copy(this.stepWorld));
+  private planStep(P: THREE.Vector3, out: THREE.Vector3) {
     const dx = P.x;
     const dz = P.z - 0.3;
     const dh = Math.hypot(dx, dz) || 1;
-    const want = Math.max(0, dh - 0.62);
+    const want = Math.max(0, dh - 0.55);
     let x = (dx / dh) * want;
     let z = 0.3 + (dz / dh) * want;
+    let side = false;
     // The cart occupies x -0.42..0.42, z -1.42..-0.12 in rig space; keep the body (r 0.22) out of it.
     if (want > 0.05 && Math.abs(x) < 0.64 && z < 0.1 && z > -1.64) {
       x = P.x >= -0.05 ? 0.64 : -0.64;
+      side = true;
       // from beside the cart, step forward only as far as needed
       const sx = P.x - (x + 0.185);
-      const reachZ = Math.sqrt(Math.max(0, 0.6 * 0.6 - sx * sx));
+      const reachZ = Math.sqrt(Math.max(0, 0.53 * 0.53 - sx * sx));
       z = Math.min(0.3, P.z + reachZ);
     }
     // Stand a little to the left of the line to the product, so the right arm comes in
@@ -231,9 +250,9 @@ export class MarketEngine {
       z -= (dx / dh) * 0.14;
     }
     const crouch = clamp((1.15 - P.y) / 0.85, 0, 1) * 0.36;
-    return out.set(x, crouch, z);
+    out.set(x, crouch, z);
+    return side;
   }
-  private v3a = new THREE.Vector3();
   private focusAim = { yaw: 0, pitch: 0 };
   private approach: { fx: number; fz: number; tx: number; tz: number; t: number; dur: number } | null = null;
 
@@ -302,7 +321,7 @@ export class MarketEngine {
     this.cart = s.makeCart(true);
     this.cart.position.set(0, 0, -0.78);
     this.rig.add(this.cart);
-    if (opts.handGrab) this.grabHands = new CartHands(this.cart, this.cart.userData.hands as THREE.Group, `${import.meta.env.BASE_URL}xr-profiles/generic-hand/`);
+    if (opts.handGrab) this.grabHands = new CartHands(this.cart, this.cart.userData.hands as THREE.Group, `${import.meta.env.BASE_URL}xr-profiles/generic-hand/`, (p) => this.planGrabStep(p));
 
     /* clipboard with the list, clipped to the cart */
     this.clipTex = s.canvasTex(256, 340, () => {});
@@ -806,7 +825,7 @@ export class MarketEngine {
     }
     const moved = Math.hypot(tx - rx, tz - rz);
     if (moved < 0.05) return;
-    this.approach = { fx: rx, fz: rz, tx, tz, t: 0, dur: clamp(0.45 + moved * 0.3, 0.5, 1.0) };
+    this.approach = { fx: rx, fz: rz, tx, tz, t: 0, dur: clamp(0.3 + moved * 0.2, 0.3, 0.65) };
   }
   private updateApproach(dt: number) {
     const a = this.approach;
@@ -2027,15 +2046,10 @@ export class MarketEngine {
       // During a grab the shopper steps out beside the cart, leans in and crouches for low
       // products, so the (real-length) arm reaches; then steps back to the handle.
       if (gh && lean > 0.001) {
-        if (this.stepFor !== gh.jobId) {
-          this.stepFor = gh.jobId;
-          gh.focus(this.stepWorld);
-        }
-        this.planStep(this.stepPlan);
-        const side = Math.min(1, lean * 1.6);
-        const fwd = smooth01((lean - 0.2) / 0.8);
-        cam.x = this.stepPlan.x * side;
-        cam.z = 0.3 + (this.stepPlan.z - 0.3) * fwd;
+        // quadratic curve start -> mid -> planned spot; `lean` already eases in and out
+        const u = 1 - lean;
+        cam.x = 2 * u * lean * this.stepMid.x + lean * lean * this.stepPlan.x;
+        cam.z = u * u * 0.3 + 2 * u * lean * this.stepMid.y + lean * lean * this.stepPlan.z;
         cam.y -= this.stepPlan.y * lean;
       }
       let yaw = this.head.yaw;
@@ -2048,12 +2062,12 @@ export class MarketEngine {
           this.focusAim.yaw = Math.atan2(-fp.x, -fp.z);
           this.focusAim.pitch = Math.atan2(fp.y, Math.hypot(fp.x, fp.z));
         }
-        yaw += angDiff(yaw, this.focusAim.yaw) * lean * 0.85;
-        pitch += (this.focusAim.pitch - pitch) * lean * 0.85;
+        yaw += angDiff(yaw, this.focusAim.yaw) * lean * 0.6;
+        pitch += (this.focusAim.pitch - pitch) * lean * 0.6;
       }
       this.camera.rotation.set(pitch, yaw, 0, "YXZ");
       gh?.setBody(cam, yaw * 0.55);
-      const fov = 70 - 10 * lean;
+      const fov = 70 - 5 * lean;
       if (Math.abs(this.camera.fov - fov) > 0.01) {
         this.camera.fov = fov;
         this.camera.updateProjectionMatrix();
@@ -2177,6 +2191,18 @@ export class MarketEngine {
       },
       handBusy: () => !!self.grabHands?.busy,
       handSpeed: (f: number) => self.grabHands && (self.grabHands.speed = f),
+      /** Test hook: start (true) / stop and return (false) a per-frame trace of the grab. */
+      handTrace: (on: boolean) => {
+        const h = self.grabHands;
+        if (!h) return null;
+        if (on) {
+          h.trace = [];
+          return null;
+        }
+        const t = h.trace;
+        h.trace = null;
+        return t;
+      },
       /** VR+ test hooks (positions are in headset/reference space, i.e. the view group). */
       vr: {
         viewY: () => self.view.position.y,

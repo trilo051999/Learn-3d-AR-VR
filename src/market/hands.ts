@@ -7,9 +7,11 @@
  *           the cart and leans or crouches as needed, see `lean`); the hand can never
  *           be further from the shoulder than a real arm reaches
  *   grip    wraps the fingers and thumb around it
- *   carry   lifts it and brings it over the cart while the body steps back
- *   place   lowers it into its slot and opens the hand (the product settles upright)
+ *   carry   lifts it over the cart's rim and down into its slot while the body steps
+ *           back, then opens the hand (the product settles upright)
  *   return  goes back to the handle and re-grips it
+ * The animation writes a goal pose; the visible hand follows it through a critically
+ * damped spring, and the body's step is planned once per grab, so motion stays smooth.
  *
  * Hands use the WebXR generic hand model (self-hosted, MIT licence) with each finger
  * joint posed in code; a built-in procedural hand is shown until it has loaded.
@@ -30,6 +32,21 @@ const smooth = (t: number) => {
 };
 const easeOut = (t: number) => 1 - Math.pow(1 - clamp01(t), 3);
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+
+/**
+ * Critically damped spring toward a target (the "SmoothDamp" formulation): reaches
+ * it without overshoot, never jumps, and is stable at any frame time.
+ * `smoothTime` ~ how long it takes to catch up.
+ */
+function dampV(cur: THREE.Vector3, target: THREE.Vector3, vel: THREE.Vector3, smoothTime: number, dt: number) {
+  const omega = 2 / smoothTime;
+  const x = omega * dt;
+  const e = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x);
+  const change = cur.clone().sub(target);
+  const temp = vel.clone().addScaledVector(change, omega).multiplyScalar(dt);
+  vel.sub(temp.clone().multiplyScalar(omega)).multiplyScalar(e);
+  cur.copy(target).add(change.add(temp).multiplyScalar(e));
+}
 
 function bezier(out: THREE.Vector3, p0: THREE.Vector3, p1: THREE.Vector3, p2: THREE.Vector3, p3: THREE.Vector3, t: number) {
   const u = 1 - t;
@@ -388,7 +405,7 @@ export interface GrabJob {
   onLanded: () => void;
 }
 
-type Phase = "idle" | "reach" | "grip" | "carry" | "place" | "return";
+type Phase = "idle" | "reach" | "grip" | "carry" | "return";
 
 const REST_CURL = 0.62;
 const OPEN_CURL = 0.04;
@@ -433,6 +450,12 @@ export class CartHands {
   private from = new THREE.Vector3();
   private fromQ = new THREE.Quaternion();
   private settleFrom = { p: new THREE.Vector3(), q: new THREE.Quaternion() };
+  // The animation writes the hand's *goal* pose; the visible hand follows it through a
+  // critically damped spring, so phase changes and arm-reach limits never cause jumps.
+  private goalP = new THREE.Vector3();
+  private goalQ = new THREE.Quaternion();
+  private handVel = new THREE.Vector3();
+
   private settling: { obj: THREE.Object3D; t: number; slot: THREE.Vector3; q: THREE.Quaternion } | null = null;
   private landed = new Map<THREE.Object3D, () => void>();
 
@@ -445,14 +468,25 @@ export class CartHands {
 
   /** Playback speed (1 = normal); tests use slow motion to inspect frames. */
   speed = 1;
+  /** Test hook: per-update samples of the hand (cart space) while recording. */
+  trace: { t: number; p: number[]; e: number[]; phase: string; lean: number; ex: number }[] | null = null;
+  private traceT = 0;
   /**
    * How far the shopper steps/leans in for the current grab (0..1), eased. The engine
    * moves the (desktop) camera - and with it the shoulders - by this.
    */
   lean = 0;
 
-  constructor(cart: THREE.Group, hostGroup: THREE.Group, handModelPath?: string) {
+  /**
+   * Called when a grab starts with the product's world position; returns how long the
+   * body needs to step in (s), 0 if no step is needed. The engine plans the step.
+   */
+  private planner: ((productWorld: THREE.Vector3) => number) | null;
+  private stepT = 0;
+
+  constructor(cart: THREE.Group, hostGroup: THREE.Group, handModelPath?: string, planner?: (productWorld: THREE.Vector3) => number) {
     this.cart = cart;
+    this.planner = planner ?? null;
     this.group = hostGroup;
     for (const c of [...hostGroup.children]) hostGroup.remove(c);
 
@@ -473,6 +507,8 @@ export class CartHands {
     this.restPosL = new THREE.Vector3(-0.17, 1.075, 0.6);
     this.right.root.position.copy(this.restPos);
     this.right.root.quaternion.copy(this.restQ);
+    this.goalP.copy(this.restPos);
+    this.goalQ.copy(this.restQ);
     this.left.root.position.copy(this.restPosL);
     this.left.root.quaternion.copy(this.restQ);
     this.right.setCurl(REST_CURL);
@@ -529,6 +565,10 @@ export class CartHands {
     this.landed.clear();
     this.phase = "idle";
     this.lean = 0;
+    this.stepT = 0;
+    this.handVel.set(0, 0, 0);
+    this.goalP.copy(this.restPos);
+    this.goalQ.copy(this.restQ);
     this.right.root.position.copy(this.restPos);
     this.right.root.quaternion.copy(this.restQ);
     this.right.setCurl(REST_CURL);
@@ -547,15 +587,27 @@ export class CartHands {
   update(dt: number) {
     dt *= this.speed;
     this.updateSettle(dt);
-    this.updateLean(dt);
+    this.updateLean();
     if (this.phase !== "idle" && this.job) this.step(dt);
+    // visible hand follows the goal pose smoothly
+    const root = this.right.root;
+    dampV(root.position, this.goalP, this.handVel, 0.055, dt);
+    root.quaternion.slerp(this.goalQ, 1 - Math.exp(-dt / 0.045));
     this.solveArms(dt);
+    if (this.trace) {
+      this.traceT += dt;
+      this.trace.push({ t: this.traceT, p: this.right.root.position.toArray(), e: this.eye.clone().sub(this.cart.position).toArray(), phase: this.phase, lean: this.lean, ex: this.excess });
+    }
   }
 
-  private updateLean(dt: number) {
-    const k = this.dur ? this.t / this.dur : 0;
-    const want = this.phase === "reach" ? smooth(k / 0.45) : this.phase === "grip" ? 1 : this.phase === "carry" ? 1 - smooth(k / 0.85) : 0;
-    this.lean += (want - this.lean) * Math.min(1, dt * 6);
+  private updateLean() {
+    // A fixed minimum-jerk timeline: the body steps in during the reach (starting at the
+    // click) and back during the carry, so it never lunges or changes its mind.
+    const stepIn = Math.max(0.3, this.stepT);
+    if (this.phase === "reach") this.lean = smooth(this.t / stepIn);
+    else if (this.phase === "grip") this.lean = 1;
+    else if (this.phase === "carry") this.lean = 1 - smooth(this.t / this.dur);
+    else this.lean = 0;
   }
 
   /** Shoulders from the eye position, turned with the torso; then hands kept within reach and arms solved. */
@@ -624,15 +676,20 @@ export class CartHands {
     this.gripCurl = Math.max(0.26, Math.min(0.72, 0.84 - this.objHalf * 5.5));
     // Product centre sits in front of the palm, deeper for larger products.
     this.gripOff.set(0, -(0.02 + this.objHalf * 0.92), -0.05 - Math.min(0.03, this.objHalf * 0.25));
-    this.start("reach", 0.95);
+    const dist = this.productLocal(this.v1).distanceTo(this.restPos);
+    // Body and hand arrive together: the reach lasts at least as long as the step.
+    job.obj.updateMatrixWorld(true);
+    this.stepT = this.planner ? this.planner(this.objCenter.clone().applyMatrix4(job.obj.matrixWorld)) : 0;
+    this.start("reach", Math.max(Math.min(0.62, Math.max(0.42, 0.36 + dist * 0.1)), this.stepT + 0.06));
   }
 
   private start(p: Phase, dur: number) {
     this.phase = p;
     this.t = 0;
     this.dur = dur;
-    this.from.copy(this.right.root.position);
-    this.fromQ.copy(this.right.root.quaternion);
+    // paths continue from the goal pose, so each phase picks up where the last ended
+    this.from.copy(this.goalP);
+    this.fromQ.copy(this.goalQ);
   }
 
   /** Product centre in cart space (world-fixed while still on the shelf). */
@@ -671,8 +728,8 @@ export class CartHands {
     this.t += dt;
     const k = clamp01(this.t / this.dur);
     const hand = this.right;
-    const pos = hand.root.position;
-    const q = hand.root.quaternion;
+    const pos = this.goalP;
+    const q = this.goalQ;
 
     switch (this.phase) {
       case "reach": {
@@ -689,7 +746,8 @@ export class CartHands {
         const pre = k > 0.35 ? smooth((k - 0.8) / 0.2) * (this.gripCurl - OPEN_CURL) * 0.35 : 0;
         hand.setCurl(open + pre, open + pre);
         // Wait for the body to get close enough (arm fully stretched = still short), max 1.2 s.
-        if (k >= 1 && (this.excess < 0.012 || this.t > this.dur + 1.2)) this.start("grip", 0.3);
+        // Wait (briefly) for the body to finish stepping in if the arm is still short.
+        if (k >= 1 && (this.excess < 0.015 || this.t > this.dur + 0.12)) this.start("grip", 0.14);
         break;
       }
       case "grip": {
@@ -697,21 +755,22 @@ export class CartHands {
         const gq = this.gripQuat(target, new THREE.Quaternion());
         q.copy(gq);
         pos.copy(this.v1.copy(this.gripOff).applyQuaternion(gq).negate().add(target));
-        // Close over the first 60%, then hold a beat before lifting.
+        // Fingers close quickly, then lift.
         const c0 = OPEN_CURL + (this.gripCurl - OPEN_CURL) * 0.35;
-        const c = lerp(c0, this.gripCurl, easeOut(k / 0.6));
+        const c = lerp(c0, this.gripCurl, easeOut(k / 0.8));
         hand.setCurl(c, Math.min(1, c * 1.15));
         if (k >= 1) {
           hand.root.updateMatrixWorld(true);
           hand.root.attach(job.obj);
           job.onLift();
-          this.start("carry", 0.95);
+          this.start("carry", Math.max(0.52, this.stepT * 0.95));
         }
         break;
       }
       case "carry": {
         const pq = this.placeQuat(new THREE.Quaternion());
-        const centreAbove = this.v4.copy(job.slot).add(new THREE.Vector3(0, this.objCenter.y + 0.06, 0));
+        // straight into the slot: up off the shelf, over the rim, down into place
+        const centreAbove = this.v4.copy(job.slot).add(new THREE.Vector3(0, this.objCenter.y + 0.01, 0));
         const end = this.v1.copy(this.gripOff).applyQuaternion(pq).negate().add(centreAbove);
         const back = new THREE.Vector3(0, 0, 0.14).applyQuaternion(this.fromQ);
         const p1 = this.v2.copy(this.from).add(back).add(new THREE.Vector3(0, 0.12, 0));
@@ -720,21 +779,7 @@ export class CartHands {
         bezier(pos, this.from, p1, p2, end, e);
         q.slerpQuaternions(this.fromQ, pq, smooth(Math.min(1, k * 1.15)));
         hand.setCurl(this.gripCurl + Math.sin(e * Math.PI) * 0.03, Math.min(1, this.gripCurl * 1.15));
-        if (k >= 1) this.start("place", 0.22);
-        break;
-      }
-      case "place": {
-        const pq = this.placeQuat(new THREE.Quaternion());
-        q.copy(pq);
-        const centre = this.v4.copy(job.slot).add(new THREE.Vector3(0, this.objCenter.y + 0.06 * (1 - smooth(k)), 0));
-        pos.copy(this.v1.copy(this.gripOff).applyQuaternion(pq).negate().add(centre));
-        if (k >= 1) {
-          this.cart.attach(job.obj);
-          this.settling = { obj: job.obj, t: 0, slot: job.slot.clone(), q: new THREE.Quaternion().setFromEuler(new THREE.Euler(0, job.yaw, 0)) };
-          this.settleFrom.p.copy(job.obj.position);
-          this.settleFrom.q.copy(job.obj.quaternion);
-          this.start("return", 0.55);
-        }
+        if (k >= 1) this.releaseInCart(job);
         break;
       }
       case "return": {
@@ -756,11 +801,20 @@ export class CartHands {
     }
   }
 
+  /** Let go of the product in the cart (it settles upright into its slot), then head back. */
+  private releaseInCart(job: GrabJob) {
+    this.cart.attach(job.obj);
+    this.settling = { obj: job.obj, t: 0, slot: job.slot.clone(), q: new THREE.Quaternion().setFromEuler(new THREE.Euler(0, job.yaw, 0)) };
+    this.settleFrom.p.copy(job.obj.position);
+    this.settleFrom.q.copy(job.obj.quaternion);
+    this.start("return", 0.38);
+  }
+
   private updateSettle(dt: number) {
     const s = this.settling;
     if (!s) return;
     s.t += dt;
-    const k = clamp01(s.t / 0.22);
+    const k = clamp01(s.t / 0.16);
     const e = easeOut(k);
     s.obj.position.lerpVectors(this.settleFrom.p, s.slot, e);
     s.obj.position.y += Math.sin(k * Math.PI) * 0.008;
