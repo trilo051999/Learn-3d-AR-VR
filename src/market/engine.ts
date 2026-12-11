@@ -913,9 +913,9 @@ export class MarketEngine {
     if (!this.blocked(this.rig.position.x, this.rig.position.z, y) || this.blocked(this.rig.position.x, this.rig.position.z, this.player.yaw)) this.player.yaw = y;
   }
   private manualMove(dt: number) {
-    // In a headset the keyboard doesn't move you (the headset emulator maps these keys
-    // to the controller thumbsticks instead, which would otherwise count twice).
-    const k = (n: string) => !this.inXR && this.keys[n];
+    // Keyboard works in VR too. A thumbstick replaces (doesn't add to) the keyboard below,
+    // so with the headset emulator's key mapping nothing counts twice.
+    const k = (n: string) => this.keys[n];
     const dp = this.dpad;
     let f = (k("w") || k("arrowup") || dp.up ? 1 : 0) - (k("s") || k("arrowdown") || dp.down ? 1 : 0);
     let t = (k("a") || k("arrowleft") || dp.left ? 1 : 0) - (k("d") || k("arrowright") || dp.right ? 1 : 0);
@@ -1379,10 +1379,18 @@ export class MarketEngine {
         return;
       }
       if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(k)) this.stopAuto();
-      if (k === "l") this.ui.toggleList();
+      // Every key also works inside VR (e.g. testing with the headset emulator).
+      if (k === "l") {
+        if (this.inXR) this.clip.visible = !this.clip.visible;
+        else this.ui.toggleList();
+      }
       if (k === "p") this.toggleAuto();
       if (k === "c") this.goCheckout();
-      if (k === "z") this.undoLast();
+      if (k === "z" || k === "u") this.undoLast();
+      if (k === "g" || k === " ") this.grabLookedAt();
+      if (/^[1-9]$/.test(k) && SECTIONS[Number(k) - 1]) this.teleport(SECTIONS[Number(k) - 1]);
+      if (k === "h" && this.inXR) this.calibrateHeight(true);
+      if (k === "v" && this.inXR) void this.gl.xr.getSession()?.end();
       if (k === "m") {
         this.muted = !this.muted;
         this.toast(this.muted ? "🔇 Sound off" : "🔊 Sound on");
@@ -2064,6 +2072,35 @@ export class MarketEngine {
       c.g.rotation.y = -Math.PI / 2 + Math.sin(time * 0.6 + i * 2) * 0.15;
     });
   }
+  /** G / Space: grab the product in the middle of your view (desktop and VR). */
+  private grabLookedAt() {
+    if (this.state !== "playing") return;
+    const eye = this.camera.getWorldPosition(new THREE.Vector3());
+    const dir = this.camera.getWorldDirection(new THREE.Vector3());
+    this.ray.set(eye, dir);
+    this.ray.far = 4.5;
+    const hit = this.ray.intersectObjects(this.s.pickMeshes, false)[0];
+    this.ray.far = Infinity;
+    let root = (hit?.object.userData.root as Pickable | undefined) ?? null;
+    if (!root) {
+      // nothing exactly in the centre: the closest product within a narrow cone
+      let best = 0.965;
+      const p = new THREE.Vector3();
+      for (const r of this.s.pickables as Pickable[]) {
+        if (r.userData.restock < 1) continue;
+        r.getWorldPosition(p);
+        if (p.distanceTo(eye) > 4.5) continue;
+        const d = p.sub(eye).normalize().dot(dir);
+        if (d > best) (best = d), (root = r);
+      }
+    }
+    if (!root || root.userData.restock < 1) {
+      this.toast("Look at a product, then press G", "bad");
+      return;
+    }
+    this.tryPick(root);
+  }
+
   private setHL(root: THREE.Object3D, on: boolean) {
     this.instancer?.highlight(root, on);
     root.traverse((o) => {

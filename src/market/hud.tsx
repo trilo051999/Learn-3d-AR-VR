@@ -227,6 +227,8 @@ function StartScreen() {
           <span>Grab it (get within reach)</span>
           <b>Blue buttons</b>
           <span>Teleport to a section</span>
+          <b>⌨️ Keys (also in VR)</b>
+          <span>G / Space grab what you look at · 1–9 jump to an aisle · C checkout · U undo · L list · M sound · in VR: H recalibrate height, V exit VR</span>
           <b>🤖 / P</b>
           <span>Autopilot shops the list for you</span>
           <b>🥽 VR</b>
